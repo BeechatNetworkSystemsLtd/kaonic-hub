@@ -350,6 +350,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if kaonic_hub::secure::start_links(&app).await.is_some() {
         kaonic_hub::secure::start_group(&app).await;
         kaonic_hub::timesync::spawn(&app);
+        kaonic_hub::adapt::spawn_reports(&app);
         let _ = app.ptt.set(kaonic_hub::ptt::Ptt::start(&app, args.ptt_udp_port).await);
         if let Some(config) = app.vpn_config.clone() {
             let config = kaonic_hub::api::vpn::with_stored_share(&app, config).await;

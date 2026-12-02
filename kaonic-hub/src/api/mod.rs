@@ -141,6 +141,8 @@ pub fn router(app: App) -> Router {
         .route("/radio/bands/{band}/test/stop", post(radio_test::stop))
         .route("/radio/mesh", put(radio_bands::put_mesh_radio))
         .route("/radio/stats", get(radio::stats))
+        .route("/radio/adaptation", get(radio_bands::adaptation))
+        .route("/radio/adaptation/history", get(radio_bands::adaptation_history))
         .route("/radio/frames", get(radio::frames))
         .route("/links", get(links::list))
         .route("/ptt", get(ptt::get))

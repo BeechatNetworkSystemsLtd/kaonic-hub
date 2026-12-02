@@ -65,6 +65,9 @@ pub struct BandStats {
     airtime: Airtime,
     last_rssi: Option<i8>,
     noise_dbm: Option<i32>,
+    /// When the noise reading was taken, Unix milliseconds.
+    #[serde(skip)]
+    noise_at_ms: i64,
     driver: DriverCounters,
 }
 
@@ -112,9 +115,12 @@ impl RadioStats {
             }
             None => (0, 0, Airtime { rx_pct: 0.0, tx_pct: 0.0 }),
         };
+        let noise_dbm = read_number(&format!("/sys/class/net/{interface}/rf215/ed"));
+        let noise_at_ms = crate::clock::now_ms();
         let stats = BandStats {
             band: band_of(&interface),
-            noise_dbm: read_number(&format!("/sys/class/net/{interface}/rf215/ed")),
+            noise_dbm,
+            noise_at_ms,
             driver: driver_counters(&interface),
             interface,
             rx_frames: counters.rx_frames,
@@ -349,6 +355,22 @@ pub async fn frames(State(app): State<App>, _: Viewer, Query(query): Query<Frame
     Ok(no_store(axum::Json(views)))
 }
 
+/// What adaptation needs from a sample: the counters read after its noise reading, so a frame
+/// sent or heard around the reading shows.
+fn observed(stats: &BandStats, mesh: &Mesh) -> crate::adapt::Observed {
+    let counters = mesh.counters();
+    crate::adapt::Observed {
+        band: stats.band,
+        ed_dbm: stats.noise_dbm,
+        ed_at_ms: stats.noise_at_ms,
+        tx_frames: counters.tx_frames,
+        rx_frames: counters.rx_frames,
+        last_tx_ms: counters.last_tx_ms,
+        last_rx_ms: counters.last_rx_ms,
+        tx_dropped: stats.driver.tx_dropped,
+    }
+}
+
 /// The live topics: a stats sample every 2 s (`radio`, `traffic`), new frames at most 4 times a second (`frames`).
 pub fn spawn_producers(app: App) {
     let Some(mesh) = app.mesh.clone() else { return };
@@ -360,6 +382,7 @@ pub fn spawn_producers(app: App) {
             tick.tick().await;
             // Sampled even when nobody watches, so the first `GET /radio/stats` has rates.
             let stats = stats_app.radio_stats.sample(&stats_mesh);
+            crate::adapt::observe(&stats_app, &observed(&stats, &stats_mesh));
             let vpn_rates = super::vpn::sample(&stats_app);
             if stats_app.bus.receivers() > 1 {
                 stats_app.bus.publish("traffic", "traffic.sample", traffic_sample(&stats, vpn_rates));

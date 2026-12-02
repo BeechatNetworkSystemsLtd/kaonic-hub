@@ -117,6 +117,8 @@ pub struct BandConfig {
     pub fcs: bool,
     pub cca: Cca,
     pub frontend: Frontend,
+    /// Adaptation of this band to its channel and neighbours; saved, never written to the driver.
+    pub adapt: kaonic_adapt::Settings,
 }
 
 fn bool_text(value: bool) -> &'static str {
@@ -197,6 +199,7 @@ impl BandConfig {
         if self.frontend.agc_target > 7 {
             problems.push(("frontend.agc_target", "Use 0 to 7.".into()));
         }
+        problems.extend(self.adapt.validate(self.tx_power));
         problems
     }
 
@@ -274,6 +277,7 @@ impl BandConfig {
             fcs: false,
             cca: Cca { enabled: true, threshold_dbm: -80, listen_us: 0, retries: 96, backoff_us: 500 },
             frontend: Frontend { agc_map: 2, agc_target: 3, lna_bypass: !sub_ghz },
+            adapt: kaonic_adapt::Settings::default(),
         }
     }
 
@@ -283,6 +287,7 @@ impl BandConfig {
         if self.modulation == Modulation::Off {
             fields.insert(0, ("modulation", "off".to_owned()));
         }
+        fields.extend(self.adapt.pairs());
         fields.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(";")
     }
 
@@ -340,6 +345,7 @@ fn from_lookup_io(get: &dyn Fn(&str) -> Option<String>, off: bool) -> io::Result
             agc_target: number(get("frontend/agc_target"), "frontend/agc_target")?,
             lna_bypass: flag("frontend/lna_bypass")?,
         },
+        adapt: kaonic_adapt::Settings::from_lookup(get),
     })
 }
 

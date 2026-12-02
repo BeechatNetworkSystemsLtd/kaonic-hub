@@ -153,6 +153,21 @@ pub type Tap = Box<dyn Fn(Tapped<'_>) + Send + Sync>;
 /// A link's purpose and the peer at its other end, when known.
 pub type LinkTag = (LinkPurpose, Option<String>);
 
+/// How a peer is heard when its frames come straight from it (not through a relay).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    /// Signal strength, dBm, averaged over its last frames.
+    pub rssi_dbm: f32,
+    /// When its last such frame came, Unix milliseconds.
+    pub last_ms: i64,
+    pub frames: u64,
+}
+
+/// Weight of a new frame in the average: a power change shows after a few frames.
+const HEARD_WEIGHT: f32 = 0.5;
+/// Peers tracked at most.
+const HEARD_MAX: usize = 64;
+
 pub struct Traffic {
     /// The last frames, and the last sequence number given.
     recent: Mutex<(VecDeque<FrameRecord>, u64)>,
@@ -164,11 +179,13 @@ pub struct Traffic {
     /// Gets a copy of everything while set; `tapped` saves taking the lock when there is none.
     tap: std::sync::RwLock<Option<Tap>>,
     tapped: std::sync::atomic::AtomicBool,
+    /// Peers heard directly on their links, by identity hash.
+    heard: Mutex<HashMap<String, Heard>>,
 }
 
 impl Default for Traffic {
     fn default() -> Self {
-        Self { recent: Mutex::new((VecDeque::with_capacity(RECENT), 0)), feed: broadcast::channel(1024).0, links: Mutex::default(), sent: Mutex::default(), tap: std::sync::RwLock::new(None), tapped: std::sync::atomic::AtomicBool::new(false) }
+        Self { recent: Mutex::new((VecDeque::with_capacity(RECENT), 0)), feed: broadcast::channel(1024).0, links: Mutex::default(), sent: Mutex::default(), tap: std::sync::RwLock::new(None), tapped: std::sync::atomic::AtomicBool::new(false), heard: Mutex::default() }
     }
 }
 
@@ -286,10 +303,15 @@ impl Traffic {
     }
 
     pub fn record(&self, mut frame: FrameRecord) {
-        if frame.purpose.is_none()
-            && let Some(link) = frame.packet.and_then(|packet| packet.link)
-        {
-            frame.purpose = self.link_tag(&link).map(|(purpose, _)| purpose);
+        if let Some(link) = frame.packet.and_then(|packet| packet.link) {
+            let tag = self.link_tag(&link);
+            if frame.purpose.is_none() {
+                frame.purpose = tag.as_ref().map(|(purpose, _)| *purpose);
+            }
+            // Hops 0: sent by the peer itself, so its signal is the peer's.
+            if let (Direction::Rx, Some(rssi), Some((_, Some(peer))), Some(0)) = (frame.direction, frame.rssi, tag, frame.packet.map(|packet| packet.hops)) {
+                self.note_heard(peer, rssi, frame.ts_ms);
+            }
         }
         if frame.step.is_none()
             && let Some(packet) = frame.packet
@@ -311,6 +333,25 @@ impl Traffic {
         }
         // Sent under no lock: a frame recorded meanwhile may reach the feed first.
         let _ = self.feed.send(frame);
+    }
+
+    fn note_heard(&self, peer: String, rssi: i8, ts_ms: i64) {
+        let mut heard = self.heard.lock().expect("heard lock");
+        if heard.len() >= HEARD_MAX && !heard.contains_key(&peer) {
+            let oldest = heard.iter().min_by_key(|(_, entry)| entry.last_ms).map(|(peer, _)| peer.clone());
+            if let Some(oldest) = oldest {
+                heard.remove(&oldest);
+            }
+        }
+        let entry = heard.entry(peer).or_insert(Heard { rssi_dbm: f32::from(rssi), last_ms: ts_ms, frames: 0 });
+        entry.rssi_dbm += HEARD_WEIGHT * (f32::from(rssi) - entry.rssi_dbm);
+        entry.last_ms = ts_ms;
+        entry.frames += 1;
+    }
+
+    /// Every peer heard directly, with how.
+    pub fn heard(&self) -> Vec<(String, Heard)> {
+        self.heard.lock().expect("heard lock").iter().map(|(peer, heard)| (peer.clone(), *heard)).collect()
     }
 
     /// The last frames, oldest first.
@@ -348,6 +389,32 @@ mod tests {
         assert_eq!(recent.first().unwrap().seq, 6);
         assert_eq!(recent.last().unwrap().ts_ms, RECENT as i64 + 4);
         assert_eq!(feed.try_recv().unwrap().ts_ms, 0);
+    }
+
+    #[test]
+    fn a_peer_is_heard_only_from_frames_it_sent_itself() {
+        let traffic = Traffic::default();
+        let link = AddressHash::new_from_slice(&[7; 16]);
+        traffic.tag_link(&link, LinkPurpose::Secure, Some("peer"));
+        let frame = |hops, rssi| FrameRecord {
+            seq: 0,
+            ts_ms: 1_000,
+            direction: Direction::Rx,
+            len: 100,
+            rssi: Some(rssi),
+            airtime_us: 1,
+            kind: FrameKind::Data,
+            packet: Some(PacketInfo { kind: FrameKind::Data, hops, destination: link, destination_type: DestinationType::Link, len: 80, link: Some(link), data_len: 64, step: None }),
+            purpose: None,
+            step: None,
+        };
+        traffic.record(frame(1, -20));
+        assert!(traffic.heard().is_empty(), "relayed: the relay's signal, not the peer's");
+        traffic.record(frame(0, -40));
+        traffic.record(frame(0, -50));
+        let heard = traffic.heard();
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].0.as_str(), heard[0].1.rssi_dbm, heard[0].1.frames), ("peer", -45.0, 2));
     }
 
     #[test]

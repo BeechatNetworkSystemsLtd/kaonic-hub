@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kaonic-handshake", "kaonic-hub", "kaonic-hub-common", "kaonic-hub-installer", "kaonic-hub-plugin", "kaonic-keystore", "kaonic-mesh", "kaonic-mux", "kaonic-pki", "kaonic-ptt", "kaonic-sim-air", "kaonic-store", "kaonic-trust", "kaonic-vpn", "kaonic-wifi"]
+members = ["kaonic-adapt", "kaonic-handshake", "kaonic-hub", "kaonic-hub-common", "kaonic-hub-installer", "kaonic-hub-plugin", "kaonic-keystore", "kaonic-mesh", "kaonic-mux", "kaonic-pki", "kaonic-ptt", "kaonic-sim-air", "kaonic-store", "kaonic-trust", "kaonic-vpn", "kaonic-wifi"]
 
 [workspace.package]
 edition = "2024"

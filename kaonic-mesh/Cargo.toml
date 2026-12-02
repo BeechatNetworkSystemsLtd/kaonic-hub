@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 reticulum = { workspace = true }
+kaonic-adapt = { path = "../kaonic-adapt" }
 # kaonic-frame and kaonic-net come from kaonic-radio, pinned by Cargo.lock.
 kaonic-frame = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 kaonic-handshake = { path = "../kaonic-handshake" }

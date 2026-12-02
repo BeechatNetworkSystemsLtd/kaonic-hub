@@ -1364,6 +1364,83 @@ paths:
         '200':
           description: One entry per band.
           content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RadioBandStats' } } } }
+  /radio/adaptation:
+    get:
+      tags: [radio]
+      operationId: getRadioAdaptation
+      summary: Every band's adaptation and its last decisions.
+      description: The last 100 decisions, oldest first, kept in memory until the hub restarts.
+      x-role: viewer
+      responses:
+        '200':
+          description: Bands and decisions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bands, entries, kept]
+                properties:
+                  bands:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        band: { type: string }
+                        interface: { type: string }
+                        enabled: { type: boolean }
+                        configured: { type: object, description: 'tx_power, cca_threshold_dbm, lna_bypass as configured.' }
+                        now: { type: object, description: The same as the radio runs them now. }
+                        noise_floor_dbm: { type: [integer, 'null'] }
+                        readings: { type: integer }
+                        boost_db: { type: integer }
+                        can_bypass: { type: boolean }
+                        legal_cca_max_dbm: { type: [integer, 'null'] }
+                  entries: { type: array, items: { $ref: '#/components/schemas/AdaptationEntry' } }
+                  kept: { type: integer }
+                  reports:
+                    type: object
+                    description: |
+                      The last report from each linked peer on how it hears this node, by identity
+                      hash. Peers exchange them on mux stream 9 while one of them adapts its TX power.
+                    additionalProperties:
+                      type: object
+                      properties:
+                        age_secs: { type: integer }
+                        tx_power: { type: integer }
+                        noise_dbm: { type: [integer, 'null'] }
+                        rssi_dbm: { type: [integer, 'null'] }
+                        heard_ago_ms: { type: [integer, 'null'] }
+                        asks: { type: boolean }
+  /radio/adaptation/history:
+    get:
+      tags: [radio]
+      operationId: getRadioAdaptationHistory
+      summary: Each adapting band's values over the last 15 minutes, for charts.
+      description: One point per 2 s sample, as columns, oldest first; kept in memory until the hub restarts.
+      x-role: viewer
+      responses:
+        '200':
+          description: Bands that adapt.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bands:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        band: { type: string }
+                        configured_tx_power: { type: integer }
+                        configured_cca_threshold_dbm: { type: integer }
+                        down_margin_db: { type: integer }
+                        up_margin_db: { type: integer }
+                        ts_ms: { type: array, items: { type: integer } }
+                        cca_threshold_dbm: { type: array, items: { type: integer } }
+                        noise_floor_dbm: { type: array, items: { type: [integer, 'null'] } }
+                        tx_power: { type: array, items: { type: integer } }
+                        margin_db: { type: array, items: { type: [integer, 'null'] }, description: 'The weakest neighbour''s margin, when every neighbour had reported.' }
   /radio/frames:
     get:
       tags: [radio]
@@ -4001,7 +4078,72 @@ components:
             agc_map: { type: integer, minimum: 0, maximum: 2 }
             agc_target: { type: integer, minimum: 0, maximum: 7 }
             lna_bypass: { type: boolean }
+        adaptation: { $ref: '#/components/schemas/AdaptationConfig' }
         filter: { $ref: '#/components/schemas/FilterChoice', description: 'Input only, as PUT /radio/bands/{band}/filter. Left out: unchanged. Refused with scope=network.' }
+    AdaptationConfig:
+      type: object
+      additionalProperties: false
+      description: |
+        Adaptation of the band to its channel and neighbours. Saved with the band; what it changes
+        (busy threshold, TX power, LNA bypass) goes to the driver only and starts again from the
+        configured values after a restart. The band's TX power is the most it uses. Left out: unchanged.
+      required: [enabled, cca, power, bypass, max_changes_per_min]
+      properties:
+        enabled: { type: boolean }
+        cca:
+          type: object
+          additionalProperties: false
+          required: [enabled, offset_db, max_dbm]
+          properties:
+            enabled: { type: boolean }
+            offset_db: { type: integer, minimum: 1, maximum: 30, description: The threshold is the noise floor plus this. }
+            max_dbm: { type: integer, minimum: -95, maximum: 4, description: The highest threshold; 863–870 MHz bands stay at −79 dBm or below. }
+        power:
+          type: object
+          additionalProperties: false
+          required: [enabled, min, down_margin_db, up_margin_db, down_every_secs, up_step, watch_secs, keep_mins, alone_secs]
+          properties:
+            enabled: { type: boolean }
+            min: { type: integer, minimum: 0, description: The lowest TX power register value; at most the band's TX power. }
+            down_margin_db: { type: integer }
+            up_margin_db: { type: integer, description: Below down_margin_db. }
+            down_every_secs: { type: integer, minimum: 10, maximum: 600 }
+            up_step: { type: integer, minimum: 1, maximum: 10 }
+            watch_secs: { type: integer, minimum: 10, maximum: 600 }
+            keep_mins: { type: integer, minimum: 1, maximum: 120 }
+            alone_secs: { type: integer, minimum: 10, maximum: 600 }
+        bypass: { type: boolean, description: Let the transceiver bypass the external LNA on strong signals (bands with the auto_bypass capability). }
+        max_changes_per_min: { type: integer, minimum: 1, maximum: 60 }
+    AdaptationEntry:
+      type: object
+      description: One decision of a band's adaptation. Also the `radio.adapt` event on the `radio` topic.
+      required: [seq, ts_ms, band, interface, part, outcome, from, to, reason, text, inputs]
+      properties:
+        seq: { type: integer }
+        ts_ms: { type: integer }
+        band: { type: string }
+        interface: { type: string }
+        part: { type: string, enum: [adaptation, cca, power, bypass] }
+        outcome: { type: string, enum: [changed, held], description: 'held: due but not made; the reason says why.' }
+        from: { type: [integer, 'null'] }
+        to: { type: [integer, 'null'] }
+        reason:
+          type: string
+          enum: [enabled, disabled, settings, measuring, noise_floor, starved, recovered, no_readings, restored, strong_signals, budget, margin_high, margin_low, report_missing, new_neighbour, no_neighbours, rollback, waiting, talking]
+        text: { type: string }
+        peer: { type: [string, 'null'], description: The neighbour a TX power decision was about. }
+        inputs:
+          type: object
+          properties:
+            noise_floor_dbm: { type: [integer, 'null'] }
+            readings: { type: integer }
+            last_ed_dbm: { type: [integer, 'null'] }
+            dropped_pct: { type: [integer, 'null'] }
+            heard_frames: { type: [integer, 'null'] }
+            boost_db: { type: integer }
+            cap_dbm: { type: [integer, 'null'] }
+            neighbours: { type: integer, description: Neighbours heard directly. }
+            margin_db: { type: [integer, 'null'], description: 'The weakest neighbour''s margin above what the modulation needs.' }
     RadioConfigInput:
       type: object
       additionalProperties: false

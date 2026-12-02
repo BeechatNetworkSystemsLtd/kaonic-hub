@@ -86,6 +86,9 @@ pub struct Counters {
     pub rx_queue_drops: u64,
     /// Packets dropped from a full send queue (bulk first).
     pub tx_queue_drops: u64,
+    /// When a frame was last sent and last heard, Unix milliseconds (0: never).
+    pub last_tx_ms: i64,
+    pub last_rx_ms: i64,
 }
 
 /// The send queue's class of a packet: 0 voice (group), 1 control, 2 bulk link data.
@@ -290,7 +293,11 @@ impl RadioInterface {
                         Ok(()) => {
                             sent += 1;
                             traffic.tap(Tapped::Frame { direction: Direction::Tx, ts_ms: now_ms() as i64, rssi: None, airtime_us, corrupt: false, bytes: frame.as_slice() });
-                            counters.lock().expect("counters lock").tx_airtime_us += airtime_us;
+                            {
+                                let mut counters = counters.lock().expect("counters lock");
+                                counters.tx_airtime_us += airtime_us;
+                                counters.last_tx_ms = now_ms() as i64;
+                            }
                             // Like a received packet: the last frame says what the packet was.
                             let last = index + 1 == count;
                             traffic.record(FrameRecord {
@@ -358,6 +365,7 @@ fn decode(
             counters.rx_frames += 1;
             counters.rx_airtime_us += airtime_us;
             counters.last_rssi = rssi.or(counters.last_rssi);
+            counters.last_rx_ms = now as i64;
         }
         let corrupt = network.receive(now, &frame).is_err();
         traffic.tap(Tapped::Frame { direction: Direction::Rx, ts_ms: now as i64, rssi, airtime_us, corrupt, bytes: &bytes });

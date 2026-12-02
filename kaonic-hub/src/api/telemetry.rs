@@ -87,5 +87,5 @@ async fn state(app: &App) -> serde_json::Value {
         None => (serde_json::Value::Null, serde_json::Value::Null),
     };
     let ptt = app.ptt.get().map(|ptt| ptt.state());
-    json!({ "device": device, "peers": peers, "radio": radio, "ptt": ptt })
+    json!({ "device": device, "peers": peers, "radio": radio, "ptt": ptt, "adaptation": crate::adapt::view()["bands"] })
 }

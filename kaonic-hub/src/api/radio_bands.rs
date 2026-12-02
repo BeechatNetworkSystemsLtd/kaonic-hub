@@ -75,6 +75,11 @@ pub(super) fn mesh_band(app: &App) -> Option<&'static Band> {
     BANDS.iter().find(|band| band.id == id)
 }
 
+/// The id of the band the mesh runs on.
+pub(crate) fn mesh_band_id(app: &App) -> Option<&'static str> {
+    mesh_band(app).map(|band| band.id)
+}
+
 /// No driver behind this node's radios: the emulator. Settings are then only stored.
 fn emulated(app: &App) -> bool {
     app.mesh.as_ref().is_some_and(|mesh| kaonic_mesh::radio::is_emulated(mesh.radio()))
@@ -151,9 +156,34 @@ pub async fn sub_ghz_default(app: &App, module: usize, tries: u32) -> RadioSetti
     fallback
 }
 
-/// What the band runs now: the driver's view, or (emulator) what was stored. The TX power is
+/// The board's front end lets the transceiver bypass the external LNA on its own: the 1X's
+/// sub-GHz bands (frontend pin configuration 3).
+fn can_bypass(app: &App, band: &Band) -> bool {
+    band.sub_ghz && kaonic_mesh::settings::is_kaonic1x(app.device.machine().as_deref())
+}
+
+/// Starts (again) the band's adaptation from what it runs now.
+fn adapt_from(app: &App, band: &'static Band, config: &BandConfig) {
+    if config.modulation == Modulation::Off {
+        crate::adapt::forget(band.id);
+    } else {
+        crate::adapt::configure(app, band.id, band.interface, config, can_bypass(app, band), emulated(app));
+    }
+}
+
+/// What the band is configured to run: the driver's view, or (emulator) what was stored, with
+/// the values adaptation changes and the adaptation settings as configured. The TX power is
 /// capped to the hub's limit, so a change kept or gone back to is one the hub will apply.
 pub(super) async fn current(app: &App, band: &Band) -> BandConfig {
+    let config = running(app, band).await;
+    if let Some(config) = crate::adapt::configured_view(band.id, config) {
+        return config;
+    }
+    let adapt = stored(app, band).await.map(|saved| saved.adapt).unwrap_or_default();
+    BandConfig { adapt, ..config }
+}
+
+async fn running(app: &App, band: &Band) -> BandConfig {
     if !emulated(app)
         && let Ok(config) = radio_config::read(&sysfs(band), is_up(band))
     {
@@ -229,6 +259,7 @@ pub(super) async fn apply_with(app: &App, band: &'static Band, config: BandConfi
             log::info!("radio {}: set {}", band.interface, written.join(", "));
         }
     }
+    adapt_from(app, band, &config);
     if persist {
         save(app, band, &config).await?;
     }
@@ -262,8 +293,13 @@ pub async fn restore_mesh_band(app: &App, interface: &str) -> Option<kaonic_mesh
     config.to_settings()
 }
 
-/// At start: the other bands' saved records.
+/// At start: the mesh band's adaptation (its record was applied before the mesh came up), then
+/// the other bands' saved records.
 pub async fn restore_other_bands(app: &App) {
+    if let Some(band) = mesh_band(app) {
+        let config = current(app, band).await;
+        adapt_from(app, band, &config);
+    }
     for band in &BANDS {
         if mesh_band(app).is_some_and(|mesh| std::ptr::eq(mesh, band)) {
             continue;
@@ -493,6 +529,7 @@ pub(super) fn config_view(config: &BandConfig) -> Value {
             "backoff_us": config.cca.backoff_us,
         },
         "frontend": { "agc_map": config.frontend.agc_map, "agc_target": config.frontend.agc_target, "lna_bypass": config.frontend.lna_bypass },
+        "adaptation": config.adapt,
     })
 }
 
@@ -553,7 +590,11 @@ async fn band_view(app: &App, band: &'static Band) -> Value {
         "config": config_view(&config),
         "used_by": used_by,
         "last_rssi": if is_mesh { app.mesh.as_ref().and_then(|mesh| mesh.counters().last_rssi) } else { None },
-        "capabilities": ["fcs", "cca", "frontend", "fsk", "qpsk", "off"],
+        "capabilities": if can_bypass(app, band) {
+            json!(["fcs", "cca", "frontend", "fsk", "qpsk", "off", "adaptation", "auto_bypass"])
+        } else {
+            json!(["fcs", "cca", "frontend", "fsk", "qpsk", "off", "adaptation"])
+        },
         "tx_power_max": limits_view(&band_limits(app, band).await),
         "pending_switch": pending,
         "last_switch": super::radio_change::last(band),
@@ -563,6 +604,16 @@ async fn band_view(app: &App, band: &'static Band) -> Value {
         view.extend(filter);
     }
     view
+}
+
+/// `GET /radio/adaptation`: every band's adaptation and its last decisions.
+pub async fn adaptation(_: Viewer) -> ApiResult<Response> {
+    Ok(no_store(axum::Json(crate::adapt::view())).into_response())
+}
+
+/// `GET /radio/adaptation/history`: the adapted values over the last 15 minutes.
+pub async fn adaptation_history(_: Viewer) -> ApiResult<Response> {
+    Ok(no_store(axum::Json(crate::adapt::history())).into_response())
 }
 
 /// `GET /radio/bands`
@@ -626,6 +677,7 @@ pub struct ConfigInput {
     fcs: Option<bool>,
     cca: Option<CcaInput>,
     frontend: Option<FrontendInput>,
+    adaptation: Option<kaonic_adapt::Settings>,
     /// `auto` or a filter's index; left out: unchanged.
     filter: Option<FilterChoice>,
 }
@@ -681,6 +733,7 @@ fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
         fcs: input.fcs.unwrap_or(now.fcs),
         cca: input.cca.map_or(now.cca, |cca| Cca { enabled: cca.enabled, threshold_dbm: cca.threshold_dbm, listen_us: cca.listen_us, retries: cca.retries, backoff_us: cca.backoff_us }),
         frontend: input.frontend.map_or(now.frontend, |frontend| Frontend { agc_map: frontend.agc_map, agc_target: frontend.agc_target, lna_bypass: frontend.lna_bypass }),
+        adapt: input.adaptation.unwrap_or(now.adapt),
     })
 }
 

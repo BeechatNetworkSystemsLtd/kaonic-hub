@@ -800,6 +800,11 @@ impl Ptt {
         })
     }
 
+    /// Voice is being sent or played: anyone holds the floor.
+    pub fn on_air(&self) -> bool {
+        self.snapshot.lock().expect("ptt snapshot lock").floor != "idle"
+    }
+
     fn publish_state(&self) {
         if self.app.bus.receivers() > 1 {
             self.app.bus.publish("ptt", "ptt.state", self.state());

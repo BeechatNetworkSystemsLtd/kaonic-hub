@@ -1,6 +1,7 @@
 //! kaonic-hub: the service behind a Kaonic device's web UI.
 
 pub mod api;
+pub mod adapt;
 pub mod app;
 pub mod auth;
 pub mod boot;

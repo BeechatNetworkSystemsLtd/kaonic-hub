@@ -96,6 +96,8 @@ pub struct Mesh {
     traffic: Arc<Traffic>,
     /// What the driver has: read when the mesh started, updated when the band is reconfigured.
     settings: Mutex<Option<RadioSettings>>,
+    /// TX power set by adaptation in place of the settings' own, while it differs.
+    adapted_tx_power: Mutex<Option<u8>>,
     info: Arc<Mutex<NodeInfo>>,
     updates: broadcast::Sender<Peer>,
     config: MeshConfig,
@@ -209,6 +211,7 @@ impl Mesh {
             counters,
             traffic,
             settings: Mutex::new(settings),
+            adapted_tx_power: Mutex::new(None),
             info: Arc::new(Mutex::new(info)),
             updates,
             config: config.clone(),
@@ -480,7 +483,10 @@ impl Mesh {
         if crate::radio::is_emulated(&self.config.radio) {
             return;
         }
-        let Some(settings) = self.radio_settings() else { return };
+        let Some(mut settings) = self.radio_settings() else { return };
+        if let Some(power) = *self.adapted_tx_power.lock().expect("adapted power lock") {
+            settings.tx_power = power;
+        }
         match crate::settings::apply(&crate::settings::sysfs_dir(&self.config.radio), &settings) {
             Ok(written) if !written.is_empty() => {
                 log::warn!("radio {}: {} changed by something else; set back", self.config.radio, written.join(", "));
@@ -488,6 +494,12 @@ impl Mesh {
             Ok(_) => {}
             Err(error) => log::debug!("radio {}: cannot check its settings: {error}", self.config.radio),
         }
+    }
+
+    /// The TX power adaptation runs instead of the configured one; None: the configured one.
+    /// Set before the driver is, so the settings are not put back meanwhile.
+    pub fn set_adapted_tx_power(&self, power: Option<u8>) {
+        *self.adapted_tx_power.lock().expect("adapted power lock") = power;
     }
 
     /// After the mesh band was reconfigured (frequency, bit rate for airtime). Called before the

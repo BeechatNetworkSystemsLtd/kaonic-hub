@@ -27,9 +27,10 @@ pub const FCS: u16 = 1 << 4;
 pub const TX_POWER: u16 = 1 << 5;
 pub const CCA: u16 = 1 << 6;
 pub const FRONTEND: u16 = 1 << 7;
+pub const ADAPT: u16 = 1 << 8;
 /// The fields every node of a mesh must share to hear each other.
 pub const LINK: u16 = FREQUENCY | CHANNEL | SPACING | MODULATION | FCS;
-pub const ALL: u16 = LINK | TX_POWER | CCA | FRONTEND;
+pub const ALL: u16 = LINK | TX_POWER | CCA | FRONTEND | ADAPT;
 
 /// The longest from the request to the switch.
 pub const MAX_LEAD: Duration = Duration::from_secs(180);
@@ -54,6 +55,7 @@ pub fn diff(a: &BandConfig, b: &BandConfig) -> u16 {
         (a.tx_power != b.tx_power, TX_POWER),
         (a.cca != b.cca, CCA),
         (a.frontend != b.frontend, FRONTEND),
+        (a.adapt != b.adapt, ADAPT),
     ] {
         if differs {
             mask |= bit;
@@ -99,6 +101,9 @@ pub fn overlay(base: &BandConfig, from: &BandConfig, mask: u16) -> BandConfig {
     }
     if mask & FRONTEND != 0 {
         out.frontend = from.frontend;
+    }
+    if mask & ADAPT != 0 {
+        out.adapt = from.adapt;
     }
     out
 }

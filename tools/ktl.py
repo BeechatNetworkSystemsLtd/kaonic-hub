@@ -102,6 +102,8 @@ def summary(items):
     events = collections.Counter()
     ptt = collections.Counter()
     bursts = []
+    adaptation = []
+    links = []
     first = last = None
     device = None
     stop = None
@@ -121,6 +123,10 @@ def summary(items):
                 bursts.append(value["burst"])
             if value.get("kind") == "telemetry.stop":
                 stop = value.get("reason")
+            if value.get("kind") == "adapt":
+                adaptation.append((time, value.get("entry") or {}))
+            if value.get("kind") == "log" and value.get("topic") == "link":
+                links.append((time, value.get("text", "")))
         elif kind == "snapshot" and device is None:
             device = (value.get("state") or {}).get("device")
     if first is None:
@@ -143,6 +149,13 @@ def summary(items):
         talker = burst.get("talker") or {}
         total = burst["frames"] + burst["lost_frames"]
         print(f"  burst from {talker.get('codename') or talker.get('id', '?')[:8]}{' (this device)' if talker.get('local') else ''}: {burst['duration_ms'] / 1000:.1f} s, played {burst['frames']}/{total}, audible gaps {burst['audible_gaps']}, longest {burst['longest_gap_ms']} ms, ended {burst['ended']}")
+    if adaptation:
+        # Adaptation decisions next to link changes, so their effect on links shows.
+        print("adaptation and links:")
+        timeline = [(time, f"{entry.get('band', '')} {entry.get('outcome', '')}: {entry.get('text', '')}") for time, entry in adaptation]
+        timeline += [(time, f"link: {text}") for time, text in links]
+        for time, text in sorted(timeline):
+            print(f"  {clock(time)}  {text}")
 
 
 def main():
