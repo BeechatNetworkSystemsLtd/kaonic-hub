@@ -12,6 +12,7 @@ mod os;
 mod peers;
 mod core_icons;
 mod logs;
+pub mod media;
 mod report;
 mod telemetry;
 pub(crate) mod plugins;
@@ -145,6 +146,9 @@ pub fn router(app: App) -> Router {
         .route("/radio/adaptation/history", get(radio_bands::adaptation_history))
         .route("/radio/frames", get(radio::frames))
         .route("/links", get(links::list))
+        .route("/media/capabilities", get(media::capabilities))
+        .route("/media/session", get(media::session).put(media::start).delete(media::stop))
+        .route("/media/preview", get(media::preview))
         .route("/ptt", get(ptt::get))
         .route("/ptt/settings", patch(ptt::patch_settings))
         .route("/ptt/test-tone", post(ptt::test_tone))

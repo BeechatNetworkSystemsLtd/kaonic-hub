@@ -2401,6 +2401,80 @@ paths:
                 properties:
                   channels: { type: array, items: { $ref: '#/components/schemas/MediaChannel' } }
                   streams: { type: array, items: { $ref: '#/components/schemas/MediaStreamStats' } }
+  /media/capabilities:
+    get:
+      tags: [media]
+      operationId: getMediaCapabilities
+      summary: Cameras, encoders and video files this node can stream.
+      description: >-
+        Cameras are the V4L2 devices with MJPEG, YUYV or H.264 capture. `cpu_h264` is x264 in GStreamer;
+        `camera_h264` is GStreamer's UVC H.264 source. Files are the `.ts`, `.mp4`, `.mov` and `.mkv`
+        files in the node's media folder (`media_dir`), named with letters, digits, `.`, `-` and `_`.
+        Probed at most every 10 s.
+      x-role: viewer
+      responses:
+        '200':
+          description: What the node offers.
+          content: { application/json: { schema: { $ref: '#/components/schemas/MediaCapabilities' } } }
+  /media/session:
+    get:
+      tags: [media]
+      operationId: getMediaSession
+      summary: The stream running on this node, if any.
+      x-role: viewer
+      responses:
+        '200':
+          description: The session, or null.
+          content: { application/json: { schema: { type: object, required: [session], properties: { session: { oneOf: [{ $ref: '#/components/schemas/MediaSession' }, { type: 'null' }] } } } } }
+    put:
+      tags: [media]
+      operationId: startMediaSession
+      summary: Start a stream (camera or file) or receive one (UDP).
+      description: >-
+        A camera or file is encoded by a GStreamer child at low priority and relayed, unchanged, to the
+        outputs: another node (its VPN address, paced so bursts fit the radio, MPEG-TS cut to whole TS
+        packets that fit the VPN MTU) and/or a host such as a computer on USB or Wi-Fi. A UDP source
+        receives a stream from other nodes (datagrams from addresses outside the VPN are rejected) and
+        relays it to the outputs. Every session can be previewed on `/media/preview`. H.264 and files
+        travel as MPEG-TS, MJPEG as RTP/JPEG (payload type 26). The session is saved and resumes after a
+        restart until it is stopped. A GStreamer process that fails is started again every few seconds.
+        One session at a time (`409`); a request the node cannot carry out (no such picture size, no
+        encoder) is `422` with code `media_failed` or `503`.
+      x-role: admin
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MediaStart' } } }
+      responses:
+        '201':
+          description: Started.
+          content: { application/json: { schema: { type: object, required: [session], properties: { session: { $ref: '#/components/schemas/MediaSession' } } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [media]
+      operationId: stopMediaSession
+      summary: Stop the stream.
+      x-role: admin
+      responses:
+        '200':
+          description: Stopped (or nothing ran).
+          content: { application/json: { schema: { type: object, properties: { session: { type: 'null' } } } } }
+  /media/preview:
+    get:
+      tags: [media]
+      operationId: mediaPreview
+      summary: WebSocket with the session's stream, for the browser to decode.
+      description: >-
+        Text messages describe the stream: `{"format": "mpegts" | "rtp-jpeg"}` when it is known (again
+        to each new socket) and `{"stopped": true}`. Binary messages are its UDP datagrams, unchanged.
+        The hub decodes nothing; a slow socket misses datagrams and its decoder waits for a keyframe.
+        Needs the page's Origin. At most 4 at once (`503`); messages from the browser are at most 4 KiB;
+        the socket is pinged every 20 s, closed after 60 s of silence, and closed with 4401 when the
+        sign-in ends.
+      x-role: viewer
+      responses:
+        '101': { description: Switching to the WebSocket. }
   /peers/{peer_id}/media:
     post:
       tags: [media]
@@ -4991,6 +5065,99 @@ components:
         bps: { type: integer, description: Bits per second. }
 
     # ── media ──
+    MediaCapabilities:
+      type: object
+      required: [default_port, pace_kbps, capabilities]
+      properties:
+        default_port: { type: integer, example: 5600 }
+        pace_kbps: { type: integer, example: 1200, description: The rate streams to other nodes are paced at. }
+        capabilities:
+          type: object
+          required: [cameras, cpu_h264, camera_h264, gstreamer, files, mtu]
+          properties:
+            cameras:
+              type: array
+              items:
+                type: object
+                required: [device, name, formats]
+                properties:
+                  device: { type: string, example: /dev/video0 }
+                  name: { type: string, example: Logitech BRIO }
+                  formats:
+                    type: array
+                    items:
+                      type: object
+                      required: [format, sizes]
+                      properties:
+                        format: { type: string, enum: [mjpeg, yuyv, h264] }
+                        sizes: { type: array, items: { type: object, required: [width, height, fps], properties: { width: { type: integer }, height: { type: integer }, fps: { type: array, items: { type: number } } } } }
+            cpu_h264: { type: boolean }
+            camera_h264: { type: boolean }
+            gstreamer: { type: boolean }
+            files: { type: array, items: { type: object, required: [name, bytes], properties: { name: { type: string }, bytes: { type: integer } } } }
+            media_dir: { type: [string, 'null'], example: /usr/local/media, description: 'Null when the configured folder is not usable.' }
+            mtu: { type: integer, description: The mesh VPN's MTU. }
+    MediaSource:
+      oneOf:
+        - type: object
+          required: [kind, device, width, height, fps, codec, encoder]
+          properties:
+            kind: { const: camera }
+            device: { type: string }
+            width: { type: integer }
+            height: { type: integer }
+            fps: { type: integer }
+            codec: { type: string, enum: [mjpeg, h264] }
+            encoder: { type: string, enum: [camera, cpu], description: Who encodes H.264; MJPEG is always the camera. }
+            bitrate_kbps: { type: [integer, 'null'], description: 'H.264 only; 700 by default, held to 100-4000 (the session shows the value used).' }
+        - type: object
+          required: [kind, name]
+          properties:
+            kind: { const: file }
+            name: { type: string }
+            repeat: { type: boolean, default: false }
+        - type: object
+          required: [kind, port]
+          properties:
+            kind: { const: udp }
+            port: { type: integer, minimum: 1024, maximum: 65535 }
+    MediaStart:
+      type: object
+      additionalProperties: false
+      required: [source]
+      properties:
+        source: { $ref: '#/components/schemas/MediaSource' }
+        outputs:
+          type: array
+          maxItems: 4
+          description: Required for a camera or file.
+          items:
+            oneOf:
+              - { type: object, required: [kind, peer_id], properties: { kind: { const: peer }, peer_id: { type: string }, port: { type: integer, minimum: 1024, maximum: 65535, default: 5600 } } }
+              - { type: object, required: [kind, host, port], description: 'A computer on a local network; not loopback, multicast or broadcast.', properties: { kind: { const: host }, host: { type: string, format: ipv4, example: 192.168.11.2 }, port: { type: integer, minimum: 1, maximum: 65535 } } }
+        pace_kbps: { type: integer, description: 'The pace to other nodes; 1200 by default, held to 100-10000.' }
+    MediaSession:
+      type: object
+      required: [state, role, source, outputs, format, started_ts_ms, stats, error]
+      properties:
+        state: { type: string, enum: [running, failed, ended], description: '`failed`: GStreamer stopped and is started again every few seconds; `ended`: a file that is not repeated played to its end.' }
+        role: { type: string, enum: [producer, consumer] }
+        source: { $ref: '#/components/schemas/MediaSource' }
+        outputs: { type: array, items: { type: object, required: [kind, address], properties: { kind: { type: string, enum: [peer, host] }, peer_id: { type: string }, address: { type: string, example: '10.20.0.2:5600' } } } }
+        format: { type: [string, 'null'], enum: [mpegts, rtp-jpeg, null] }
+        started_ts_ms: { $ref: '#/components/schemas/TimestampMs' }
+        stats:
+          type: object
+          required: [in_packets, in_kbps, sent_packets, dropped, rejected, send_errors, previews]
+          properties:
+            in_packets: { type: integer }
+            in_kbps: { type: integer }
+            sent_packets: { type: integer }
+            dropped: { type: integer, description: Datagrams too far behind the pace to another node, not sent. }
+            rejected: { type: integer, description: 'Datagrams from senders outside the VPN, too large, or not of the stream''s format.' }
+            send_errors: { type: integer }
+            previews: { type: integer, description: Open preview sockets. }
+        error: { type: [string, 'null'], description: Why the GStreamer process ended. }
     MediaChannelSpec:
       type: object
       additionalProperties: false

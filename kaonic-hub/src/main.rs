@@ -356,6 +356,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     kaonic_hub::api::radio::spawn_producers(app.clone());
     kaonic_hub::api::radio_bands::restore_other_bands(&app).await;
     kaonic_hub::api::radio_bands::spawn(app.clone());
+    kaonic_hub::api::media::restore(app.clone());
     kaonic_hub::remote::spawn(app.clone());
     if kaonic_hub::secure::start_links(&app).await.is_some() {
         kaonic_hub::secure::start_group(&app).await;
