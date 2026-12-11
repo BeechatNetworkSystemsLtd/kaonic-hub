@@ -46,3 +46,9 @@ codegen-units = 1
 # A panic in any thread ends the process, so systemd restarts it (Restart=always) rather than
 # a dead thread leaving a hub that looks alive but no longer hears the radio.
 panic = "abort"
+
+# Release code with symbols and line tables, for perf on the board.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
