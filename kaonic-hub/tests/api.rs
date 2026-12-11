@@ -868,10 +868,14 @@ async fn test_messages_are_checked_and_need_a_radio() {
 async fn moving_the_mesh_needs_a_mesh() {
     let mut hub = self::hub("mesh-radio");
     hub.set_up().await;
-    let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", json!({ "module": 2 })).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
-    let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", json!({ "module": 1 })).await;
-    assert_eq!((status, error["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("mesh_unavailable")), "{error}");
+    for bad in [json!({ "module": 2 }), json!({ "band": "c_sub" }), json!({})] {
+        let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    }
+    for good in [json!({ "module": 1 }), json!({ "band": "b_24" })] {
+        let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", good).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("mesh_unavailable")), "{error}");
+    }
 }
 
 #[tokio::test]

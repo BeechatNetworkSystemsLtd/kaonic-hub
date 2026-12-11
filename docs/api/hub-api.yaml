@@ -1325,14 +1325,16 @@ paths:
     put:
       tags: [radio]
       operationId: putMeshRadio
-      summary: Move the mesh to radio A or radio B.
+      summary: Move the mesh to another band (radio A or B, sub-GHz or 2.4 GHz).
       description: >-
-        The mesh (and the links, VPN and push-to-talk on it) runs on one radio module. This copies the
-        mesh band's settings and filter choice to the same band (sub-GHz or 2.4 GHz) of the chosen
-        module, saves the choice (`mesh.radio`, which wins over the hub's `--radio`) and restarts the
-        hub on it about 2 s after answering (`202`). Choosing the module the mesh is on already
-        changes nothing (`200`). Other nodes are not changed. Refused while a change of the mesh band
-        is pending (`409`), and without a mesh, on the emulator or on a board without that module (`503`).
+        The mesh (and the links, VPN and push-to-talk on it) runs on one band. Moving it to the same
+        range on the other module copies the mesh band's settings and filter choice, so the node stays
+        on the network's frequency; moving it to the other range runs the band on its own saved settings
+        (its defaults if it has none). The choice is saved (`mesh.radio`, which wins over the hub's
+        `--radio`) and the hub restarts on it about 2 s after answering (`202`). Choosing the band the
+        mesh is on already changes nothing (`200`). Other nodes are not changed. `module` alone (older
+        clients) means that module's band in the mesh band's range. Refused while a change of the mesh
+        band is pending (`409`), and without a mesh, on the emulator or on a board without that radio (`503`).
       x-role: admin
       requestBody:
         required: true
@@ -1341,15 +1343,15 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [module]
               properties:
+                band: { $ref: '#/components/schemas/BandId' }
                 module: { $ref: '#/components/schemas/ModuleIndex' }
       responses:
         '200':
-          description: Already on that module.
+          description: Already on that band.
           content: { application/json: { schema: { $ref: '#/components/schemas/MeshRadio' } } }
         '202':
-          description: Saved; the hub restarts on the new module.
+          description: Saved; the hub restarts on the new band.
           content: { application/json: { schema: { $ref: '#/components/schemas/MeshRadio' } } }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Validation' }
@@ -4013,8 +4015,9 @@ components:
         last_error: { type: [string, 'null'] }
     MeshRadio:
       type: object
-      required: [module, interface, restarting]
+      required: [band, module, interface, restarting]
       properties:
+        band: { $ref: '#/components/schemas/BandId' }
         module: { $ref: '#/components/schemas/ModuleIndex' }
         interface: { type: string, example: rf09_b }
         restarting: { type: boolean }

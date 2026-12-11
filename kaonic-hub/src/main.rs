@@ -509,7 +509,7 @@ async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioS
     let settings = match parsed {
         Some(settings) => settings,
         // commd may still be starting with the hub: asked for a few seconds.
-        None => kaonic_hub::api::radio_bands::sub_ghz_default(app, usize::from(iface.ends_with("_b")), 5).await,
+        None => kaonic_hub::api::radio_bands::default_for_interface(app, iface, 5).await,
     };
     let text = format!(
         "{},{},{},{},{},{}",

@@ -156,6 +156,17 @@ pub async fn sub_ghz_default(app: &App, module: usize, tries: u32) -> RadioSetti
     fallback
 }
 
+/// The settings a radio starts from when none are saved: the 2.4 GHz band's defaults for a
+/// 2.4 GHz interface, else the sub-GHz default of its module ([`sub_ghz_default`]).
+pub async fn default_for_interface(app: &App, interface: &str, tries: u32) -> RadioSettings {
+    match BANDS.iter().find(|band| band.interface == interface) {
+        Some(band) if !band.sub_ghz => kaonic_mesh::radio_config::BandConfig::default_for(false)
+            .to_settings()
+            .expect("the 2.4 GHz default is OFDM"),
+        _ => sub_ghz_default(app, usize::from(interface.ends_with("_b")), tries).await,
+    }
+}
+
 /// The board's front end lets the transceiver bypass the external LNA on its own: the 1X's
 /// sub-GHz bands (frontend pin configuration 3).
 fn can_bypass(app: &App, band: &Band) -> bool {
@@ -192,6 +203,11 @@ async fn running(app: &App, band: &Band) -> BandConfig {
     if let Some(config) = stored(app, band).await {
         return config;
     }
+    fresh(app, band).await
+}
+
+/// The band's defaults, on its module's sub-GHz start frequency for a sub-GHz band.
+async fn fresh(app: &App, band: &Band) -> BandConfig {
     let config = BandConfig::default_for(band.sub_ghz);
     if !band.sub_ghz {
         return config;
@@ -281,14 +297,26 @@ pub(super) async fn save(app: &App, band: &Band, config: &BandConfig) -> ApiResu
 /// At start, before the mesh: the mesh band's saved record, applied, as the mesh sees it.
 pub async fn restore_mesh_band(app: &App, interface: &str) -> Option<kaonic_mesh::settings::RadioSettings> {
     let band = BANDS.iter().find(|band| band.interface == interface)?;
-    let config = stored(app, band).await?;
+    let config = stored(app, band).await;
     if !kaonic_mesh::radio::is_emulated(interface) {
-        let applied = tokio::task::spawn_blocking(move || radio_config::apply(&sysfs(band), &config)).await.ok()?;
+        // The 2.4 GHz interfaces start down; the mesh's one has to be up.
+        let applied = tokio::task::spawn_blocking(move || {
+            if let Some(config) = config {
+                radio_config::apply(&sysfs(band), &config)?;
+            }
+            if !is_up(band) {
+                ip_link(band.interface, true)?;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .ok()?;
         if let Err(error) = applied {
             log::warn!("radio {interface}: saved settings not applied: {error}");
             return None;
         }
     }
+    let config = config?;
     push_filter(app, band).await;
     config.to_settings()
 }
@@ -1032,33 +1060,55 @@ fn same_band_on(module: u8, from: &Band) -> Option<&'static Band> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshRadioInput {
-    /// 0 = radio A, 1 = radio B.
-    module: u8,
+    /// The band to run the mesh on.
+    band: Option<String>,
+    /// 0 = radio A, 1 = radio B, in the mesh band's range; for clients that predate `band`.
+    module: Option<u8>,
 }
 
 #[derive(Serialize)]
 struct MeshRadioView {
+    band: &'static str,
     module: u8,
     interface: &'static str,
     restarting: bool,
 }
 
-/// `PUT /radio/mesh`: moves the mesh (and the links, VPN and push-to-talk on it) to the other
-/// radio module. The mesh band's settings and filter choice go to the same band of that module,
-/// so the node stays on the network's frequency; the choice is saved and the hub restarts on it.
-pub async fn put_mesh_radio(State(app): State<App>, Admin(_): Admin, Json(input): Json<MeshRadioInput>) -> ApiResult<Response> {
-    if input.module > 1 {
-        return Err(ApiError::field("module", "Use 0 (radio A) or 1 (radio B)."));
+/// Refuses a request that names no band of this board, before anything else is looked at.
+fn check_mesh_input(input: &MeshRadioInput) -> ApiResult<()> {
+    match (&input.band, input.module) {
+        (Some(id), _) if !BANDS.iter().any(|band| band.id == id) => Err(ApiError::field("band", "Use a_sub, a_24, b_sub or b_24.")),
+        (None, Some(module)) if module > 1 => Err(ApiError::field("module", "Use 0 (radio A) or 1 (radio B).")),
+        (None, None) => Err(ApiError::field("band", "Choose a band.")),
+        _ => Ok(()),
     }
+}
+
+/// The band `input` asks the mesh to move to from `from`.
+fn mesh_target(input: &MeshRadioInput, from: &Band) -> ApiResult<&'static Band> {
+    check_mesh_input(input)?;
+    match (&input.band, input.module) {
+        (Some(id), _) => band(id),
+        (None, Some(module)) => same_band_on(module, from).ok_or_else(ApiError::internal),
+        (None, None) => Err(ApiError::internal()),
+    }
+}
+
+/// `PUT /radio/mesh`: moves the mesh (and the links, VPN and push-to-talk on it) to another band.
+/// In the same range the mesh band's settings and filter choice go with it, so the node stays on
+/// the network's frequency; in the other range the band runs on its own saved settings. The
+/// choice is saved and the hub restarts on it.
+pub async fn put_mesh_radio(State(app): State<App>, Admin(_): Admin, Json(input): Json<MeshRadioInput>) -> ApiResult<Response> {
+    check_mesh_input(&input)?;
     let Some(from) = mesh_band(&app) else {
         return Err(ApiError::unavailable("mesh_unavailable", "The mesh is not running on this hub, so there is nothing to move."));
     };
     if emulated(&app) {
         return Err(ApiError::unavailable("radio_unavailable", "The emulator's nodes have one radio; there is nothing to move."));
     }
-    let to = same_band_on(input.module, from).ok_or_else(ApiError::internal)?;
+    let to = mesh_target(&input, from)?;
     if std::ptr::eq(from, to) {
-        return Ok(no_store(axum::Json(MeshRadioView { module: to.module, interface: to.interface, restarting: false })));
+        return Ok(no_store(axum::Json(MeshRadioView { band: to.id, module: to.module, interface: to.interface, restarting: false })));
     }
     if PENDING.lock().expect("radio pending lock").is_some() || super::radio_change::busy() {
         return Err(ApiError::conflict("A change of the mesh band is in progress; wait until it ends."));
@@ -1067,8 +1117,15 @@ pub async fn put_mesh_radio(State(app): State<App>, Admin(_): Admin, Json(input)
         return Err(ApiError::unavailable("radio_unavailable", format!("This board has no radio {} ({}).", if to.module == 0 { "A" } else { "B" }, to.interface)));
     }
     super::radio_test::stop_band(to.id);
-    let config = current(&app, from).await;
-    let filter = stored_filter(&app, from).await;
+    let (config, filter) = if from.sub_ghz == to.sub_ghz {
+        (current(&app, from).await, stored_filter(&app, from).await)
+    } else {
+        let config = match stored(&app, to).await.filter(|config| config.modulation != Modulation::Off) {
+            Some(config) => config,
+            None => fresh(&app, to).await,
+        };
+        (config, stored_filter(&app, to).await)
+    };
     apply(&app, to, config, Some(filter)).await?;
     let interface = to.interface.to_owned();
     app.store.call(move |c| kaonic_store::settings::set(c, MESH_RADIO_KEY, &interface)).await?;
@@ -1081,7 +1138,7 @@ pub async fn put_mesh_radio(State(app): State<App>, Admin(_): Admin, Json(input)
         tokio::time::sleep(Duration::from_secs(2)).await;
         std::process::exit(0);
     });
-    Ok((StatusCode::ACCEPTED, no_store(axum::Json(MeshRadioView { module: to.module, interface: to.interface, restarting: true }))).into_response())
+    Ok((StatusCode::ACCEPTED, no_store(axum::Json(MeshRadioView { band: to.id, module: to.module, interface: to.interface, restarting: true }))).into_response())
 }
 
 #[cfg(test)]
@@ -1096,6 +1153,19 @@ mod tests {
         assert_eq!(same_band_on(0, a_sub).unwrap().interface, "rf09_a");
         assert_eq!(same_band_on(0, b_24).unwrap().interface, "rf24_a");
         assert!(same_band_on(2, a_sub).is_none());
+    }
+
+    #[test]
+    fn the_mesh_moves_to_the_band_asked_for() {
+        let a_sub = band("a_sub").unwrap();
+        let target = |json: &str| mesh_target(&serde_json::from_str(json).unwrap(), a_sub).map(|band| band.interface);
+
+        assert_eq!(target(r#"{"band":"b_24"}"#).unwrap(), "rf24_b");
+        assert_eq!(target(r#"{"band":"a_24"}"#).unwrap(), "rf24_a");
+        assert_eq!(target(r#"{"module":1}"#).unwrap(), "rf09_b");
+        assert!(target(r#"{"band":"c_sub"}"#).is_err());
+        assert!(target(r#"{"module":2}"#).is_err());
+        assert!(target("{}").is_err());
     }
 
     fn input(json: &str) -> ConfigInput {
