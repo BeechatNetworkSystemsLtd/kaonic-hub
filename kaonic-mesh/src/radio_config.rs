@@ -21,6 +21,9 @@ pub const G24_RANGES: [(u64, u64); 1] = [(2_400_000_000, 2_483_500_000)];
 
 /// Driver limits (its sysfs attributes and API).
 const EDD_US_MAX: u32 = 8064;
+/// The CCA listen time used for 0. The modulation's own is several times longer, and each frame
+/// waits for it before going out, which costs a loaded link about a tenth of its throughput.
+pub const DEFAULT_LISTEN_US: u32 = 160;
 const BACKOFF_US_MAX: u32 = 2000;
 const SPACING_MAX: u32 = 6_375_000;
 /// The TX power register goes to 31.
@@ -92,7 +95,7 @@ pub struct Cca {
     pub enabled: bool,
     /// Energy above which the channel counts as busy, dBm (−127..4).
     pub threshold_dbm: i8,
-    /// Energy detection time; 0 lets the driver pick the modulation's own.
+    /// Energy detection time; 0 is [`DEFAULT_LISTEN_US`].
     pub listen_us: u32,
     pub retries: u8,
     pub backoff_us: u32,
@@ -237,7 +240,8 @@ impl BandConfig {
         out.push(("fcs", bool_text(self.fcs).to_owned()));
         out.push(("cca/enable", bool_text(self.cca.enabled).to_owned()));
         out.push(("cca/threshold", self.cca.threshold_dbm.to_string()));
-        out.push(("cca/listen_us", self.cca.listen_us.to_string()));
+        let listen_us = if self.cca.listen_us == 0 { DEFAULT_LISTEN_US } else { self.cca.listen_us };
+        out.push(("cca/listen_us", listen_us.to_string()));
         out.push(("cca/retries", self.cca.retries.to_string()));
         out.push(("cca/backoff", self.cca.backoff_us.to_string()));
         out.push(("frontend/agc_map", self.frontend.agc_map.to_string()));
@@ -275,7 +279,7 @@ impl BandConfig {
             modulation: Modulation::Ofdm { mcs: DEFAULT_OFDM_MCS, opt: 0 },
             tx_power: if sub_ghz { 10 } else { 6 },
             fcs: false,
-            cca: Cca { enabled: true, threshold_dbm: -80, listen_us: 0, retries: 96, backoff_us: 500 },
+            cca: Cca { enabled: true, threshold_dbm: -80, listen_us: DEFAULT_LISTEN_US, retries: 96, backoff_us: 500 },
             frontend: Frontend { agc_map: 2, agc_target: 3, lna_bypass: !sub_ghz },
             adapt: kaonic_adapt::Settings::default(),
         }
