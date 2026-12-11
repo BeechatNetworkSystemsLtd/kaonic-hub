@@ -288,15 +288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -709,18 +700,22 @@ dependencies = [
 
 [[package]]
 name = "kaonic-crc"
+version = "0.2.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
+
+[[package]]
+name = "kaonic-fec"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
 dependencies = [
- "crc32fast",
- "libc",
- "log",
+ "kaonic-crc",
+ "kaonic-frame",
 ]
 
 [[package]]
 name = "kaonic-frame"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
 
 [[package]]
 name = "kaonic-handshake"
@@ -831,6 +826,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "kaonic-adapt",
+ "kaonic-fec",
  "kaonic-frame",
  "kaonic-handshake",
  "kaonic-mux",
@@ -853,9 +849,10 @@ version = "0.1.0"
 [[package]]
 name = "kaonic-net"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
 dependencies = [
  "kaonic-crc",
+ "kaonic-fec",
  "kaonic-frame",
  "labrador-ldpc",
  "log",

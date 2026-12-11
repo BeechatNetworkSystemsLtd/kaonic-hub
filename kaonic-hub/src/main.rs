@@ -87,6 +87,16 @@ fn args() -> Result<Args, String> {
         share: Default::default(),
         forward: kaonic_vpn::forward::defaults(),
     };
+    // A larger VPN packet, so one FEC frame carries up to ~1.9 KB. Too small would leave the
+    // tunnel an MTU below IPv4's 576; too large would not fit a frame.
+    if let Some(size) = std::env::var("KAONIC_VPN_MAX_PACKET").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if (600..=1900).contains(&size) {
+            vpn.max_packet = size;
+        } else {
+            log::warn!("KAONIC_VPN_MAX_PACKET={size} ignored: use 600 to 1900");
+        }
+    }
+
     let mut iter = std::env::args().skip(1);
     while let Some(flag) = iter.next() {
         let mut value = || iter.next().ok_or_else(|| format!("{flag} needs a value"));

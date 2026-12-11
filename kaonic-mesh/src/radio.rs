@@ -113,6 +113,11 @@ impl RadioSocket {
         &self.iface
     }
 
+    /// Whether this is a node on the `kaonic-sim-air` emulator rather than a radio interface.
+    pub fn is_emulated(&self) -> bool {
+        matches!(self.bearer, Bearer::Air(_))
+    }
+
     /// Waits for the next frame and copies it into `buffer`. Returns its length,
     /// or None for a frame larger than the buffer (dropped).
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
