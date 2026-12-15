@@ -17,6 +17,7 @@ use crate::settings::RadioSettings;
 
 /// Frequency ranges: the sub-GHz transceiver covers 389.5–510 and 779–1020 MHz.
 pub const SUB_GHZ_RANGES: [(u64, u64); 2] = [(389_500_000, 510_000_000), (779_000_000, 1_020_000_000)];
+/// Frequency range of the 2.4 GHz transceiver: 2400–2483.5 MHz.
 pub const G24_RANGES: [(u64, u64); 1] = [(2_400_000_000, 2_483_500_000)];
 
 /// Driver limits (its sysfs attributes and API).
@@ -78,47 +79,89 @@ fn rate(limits: &[u8], index: u8) -> u8 {
     limits.get(usize::from(index)).copied().unwrap_or_else(|| limits.iter().copied().min().unwrap_or(0))
 }
 
+/// The PHY a band runs, in the driver's numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Modulation {
+    /// Band switched off (its interface down).
     Off,
     /// `opt` as the driver numbers it: 0 is option 1.
-    Ofdm { mcs: u8, opt: u8 },
+    Ofdm {
+        /// MR-OFDM MCS, 0–6.
+        mcs: u8,
+        /// OFDM option, 0–3.
+        opt: u8,
+    },
     /// Chip rate index 0–3 (100, 200, 1000, 2000 kchip/s) and rate mode 0–4.
-    Qpsk { fchip: u8, mode: u8 },
+    Qpsk {
+        /// Chip rate index.
+        fchip: u8,
+        /// Rate mode.
+        mode: u8,
+    },
     /// Symbol rate index 0–5, modulation index 0–7, order 0 (2-FSK) / 1 (4-FSK), BT 0–3,
     /// FEC, data whitening, preamble length 1–1023.
-    Fsk { srate: u8, midx: u8, mord: u8, bt: u8, fec: bool, dw: bool, preamble: u16 },
+    Fsk {
+        /// Symbol rate index (50 to 400 ksymbol/s).
+        srate: u8,
+        /// Modulation index, as an index.
+        midx: u8,
+        /// Order.
+        mord: u8,
+        /// BT, as an index.
+        bt: u8,
+        /// Forward error correction.
+        fec: bool,
+        /// Data whitening.
+        dw: bool,
+        /// Preamble length.
+        preamble: u16,
+    },
 }
 
+/// Listen before talk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cca {
+    /// Assess the channel before every transmit.
     pub enabled: bool,
     /// Energy above which the channel counts as busy, dBm (−127..4).
     pub threshold_dbm: i8,
     /// Energy detection time; 0 is [`DEFAULT_LISTEN_US`].
     pub listen_us: u32,
+    /// Attempts after the first on a busy channel before the frame is dropped.
     pub retries: u8,
+    /// Base wait between attempts, µs (0–2000).
     pub backoff_us: u32,
 }
 
+/// The receiver front end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frontend {
+    /// AGC gain map: 0 internal, 1 +9 dB, 2 +12 dB.
     pub agc_map: u8,
+    /// AGC target level, 0 (−21 dB) to 7 (−42 dB).
     pub agc_target: u8,
+    /// Bypass the external LNA.
     pub lna_bypass: bool,
 }
 
+/// One band's configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BandConfig {
+    /// Channel 0 frequency, Hz.
     pub frequency_hz: u64,
+    /// Channel number.
     pub channel: u16,
+    /// Channel spacing, Hz.
     pub channel_spacing_hz: u32,
+    /// The PHY, or off.
     pub modulation: Modulation,
     /// Transceiver TX power register, 0–31.
     pub tx_power: u8,
     /// The chip appends a frame check sequence (changes the interface MTU).
     pub fcs: bool,
+    /// Listen before talk.
     pub cca: Cca,
+    /// The receiver front end.
     pub frontend: Frontend,
     /// Adaptation of this band to its channel and neighbours; saved, never written to the driver.
     pub adapt: kaonic_adapt::Settings,
@@ -295,6 +338,8 @@ impl BandConfig {
         fields.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(";")
     }
 
+    /// The configuration from an [`encode`](Self::encode)d record; `None` if a field is missing
+    /// or unreadable.
     pub fn decode(text: &str) -> Option<Self> {
         let get = |key: &str| text.split(';').find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v.trim()));
         from_lookup(&|key: &str| get(key).map(str::to_owned), get("modulation") == Some("off"))
@@ -378,6 +423,7 @@ pub fn apply(dir: &Path, config: &BandConfig) -> io::Result<Vec<&'static str>> {
 /// `"KRC1" | seconds until the switch u16 | the band record`.
 pub const SWITCH_MAGIC: &[u8; 4] = b"KRC1";
 
+/// The switch message: the change in `in_secs` seconds to `config`.
 pub fn encode_switch(in_secs: u16, config: &BandConfig) -> Vec<u8> {
     let mut out = SWITCH_MAGIC.to_vec();
     out.extend_from_slice(&in_secs.to_be_bytes());
@@ -385,6 +431,7 @@ pub fn encode_switch(in_secs: u16, config: &BandConfig) -> Vec<u8> {
     out
 }
 
+/// The seconds until the switch and the band record, if `data` is a switch message.
 pub fn decode_switch(data: &[u8]) -> Option<(u16, BandConfig)> {
     let rest = data.strip_prefix(SWITCH_MAGIC)?;
     let (secs, record) = rest.split_first_chunk::<2>()?;
@@ -395,6 +442,7 @@ pub fn decode_switch(data: &[u8]) -> Option<(u16, BandConfig)> {
 /// How long after switching a node waits to hear a peer before it goes back.
 pub const SWITCH_CONFIRM: Duration = Duration::from_secs(60);
 
+/// What a scheduled switch asks for now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwitchStep {
     /// Not yet time.
@@ -410,13 +458,17 @@ pub enum SwitchStep {
 /// A scheduled change of the mesh band.
 #[derive(Clone, Copy, Debug)]
 pub struct Switch {
+    /// The configuration to go back to.
     pub previous: BandConfig,
+    /// The configuration to switch to.
     pub next: BandConfig,
+    /// When to switch.
     pub at: Instant,
     switched_at: Option<Instant>,
 }
 
 impl Switch {
+    /// A change from `previous` to `next` at `at`.
     pub fn new(previous: BandConfig, next: BandConfig, at: Instant) -> Self {
         Self { previous, next, at, switched_at: None }
     }
@@ -426,6 +478,7 @@ impl Switch {
         Self { previous, next, at: now, switched_at: Some(now) }
     }
 
+    /// When this node switched, if it has.
     pub fn switched_at(&self) -> Option<Instant> {
         self.switched_at
     }

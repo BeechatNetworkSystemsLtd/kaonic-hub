@@ -4143,7 +4143,7 @@ components:
           properties:
             enabled: { type: boolean }
             threshold_dbm: { type: integer, minimum: -127, maximum: 4 }
-            listen_us: { type: integer, minimum: 0, maximum: 8064, description: 0 lets the driver use the modulation's own. }
+            listen_us: { type: integer, minimum: 0, maximum: 8064, description: Listen time in µs; 0 means 160. }
             retries: { type: integer, minimum: 0, maximum: 255 }
             backoff_us: { type: integer, minimum: 0, maximum: 2000 }
         frontend:

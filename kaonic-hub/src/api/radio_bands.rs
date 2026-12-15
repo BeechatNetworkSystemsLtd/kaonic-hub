@@ -29,8 +29,11 @@ use crate::error::{ApiError, ApiResult};
 /// The mux stream that carries network-wide radio changes.
 pub const STREAM_RADIO: u8 = 4;
 
+/// One of the board's four bands: a module's sub-GHz or 2.4 GHz transceiver.
 pub(super) struct Band {
+    /// The API's name for it, e.g. `a_sub`.
     pub(super) id: &'static str,
+    /// Its network interface, e.g. `rf09_a`.
     pub(super) interface: &'static str,
     module: u8,
     sub_ghz: bool,
@@ -43,6 +46,7 @@ const BANDS: [Band; 4] = [
     Band { id: "b_24", interface: "rf24_b", module: 1, sub_ghz: false },
 ];
 
+/// The band named `id`, or not found.
 pub(super) fn band(id: &str) -> ApiResult<&'static Band> {
     BANDS.iter().find(|band| band.id == id).ok_or_else(|| ApiError::not_found("There is no such band."))
 }
@@ -64,6 +68,7 @@ pub(crate) async fn test_target(app: &App, id: &str) -> ApiResult<(&'static str,
     Ok((band.id, band.interface))
 }
 
+/// The frequency ranges the band's transceiver covers, Hz.
 pub(super) fn ranges(band: &Band) -> &'static [(u64, u64)] {
     if band.sub_ghz { &SUB_GHZ_RANGES } else { &G24_RANGES }
 }
@@ -118,6 +123,7 @@ pub async fn tx_limits(app: &App, module: usize) -> TxPowerLimits {
     TxPowerLimits::for_machine(app.device.machine().as_deref())
 }
 
+/// The board's TX power limits for the band's module.
 pub(super) async fn band_limits(app: &App, band: &Band) -> TxPowerLimits {
     tx_limits(app, usize::from(band.module)).await
 }
@@ -541,6 +547,7 @@ fn modulation_view(modulation: Modulation) -> Value {
     }
 }
 
+/// A configuration as the API shows it.
 pub(super) fn config_view(config: &BandConfig) -> Value {
     json!({
         "frequency_hz": config.frequency_hz,
@@ -578,6 +585,7 @@ pub(super) fn clear_pending() {
     *PENDING.lock().expect("radio pending lock") = None;
 }
 
+/// Packets the mesh has received; 0 without a mesh.
 pub(super) fn rx_packets(app: &App) -> u64 {
     app.mesh.as_ref().map_or(0, |mesh| mesh.counters().rx_packets)
 }
@@ -658,6 +666,8 @@ pub async fn get(State(app): State<App>, _: Viewer, Path(id): Path<String>) -> A
     Ok(no_store(axum::Json(band_view(&app, band(&id)?).await)))
 }
 
+/// A modulation as the API takes it, in its units rather than the driver's indices. FSK fields
+/// left out keep the band's current FSK value.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModulationInput {
@@ -675,6 +685,7 @@ pub enum ModulationInput {
     },
 }
 
+/// Listen before talk as the API takes it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CcaInput {
@@ -685,6 +696,7 @@ pub struct CcaInput {
     backoff_us: u32,
 }
 
+/// The receiver front end as the API takes it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrontendInput {
@@ -765,6 +777,7 @@ fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
     })
 }
 
+/// `scope`: `node` (the default) changes this node only, `network` the mesh band on every node.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeQuery {
@@ -891,6 +904,7 @@ pub(crate) async fn check_remote(app: &App, band_id: &str, input: &Value) -> Api
     Ok(())
 }
 
+/// The body of `PUT /radio/bands/{band}/filter`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterInput {
@@ -1057,6 +1071,7 @@ fn same_band_on(module: u8, from: &Band) -> Option<&'static Band> {
     BANDS.iter().find(|band| band.module == module && band.sub_ghz == from.sub_ghz)
 }
 
+/// The body of `PUT /radio/mesh`: `band`, or `module` for older clients.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshRadioInput {

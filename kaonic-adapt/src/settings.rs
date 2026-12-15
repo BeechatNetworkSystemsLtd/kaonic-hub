@@ -7,10 +7,14 @@ use serde::{Deserialize, Serialize};
 /// already hold transmissions back.
 pub const CCA_FLOOR_DBM: i8 = -95;
 
+/// A band's adaptation as the admin configured it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Adapt this band at all; off, it runs as configured.
     pub enabled: bool,
+    /// Busy threshold adaptation.
     pub cca: CcaSettings,
+    /// TX power adaptation.
     pub power: PowerSettings,
     /// Let the transceiver bypass the external LNA on strong signals (boards that can).
     pub bypass: bool,
@@ -18,8 +22,10 @@ pub struct Settings {
     pub max_changes_per_min: u8,
 }
 
+/// How the busy threshold follows the measured noise floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CcaSettings {
+    /// Adapt the busy threshold.
     pub enabled: bool,
     /// The threshold is the noise floor plus this, dB.
     pub offset_db: u8,
@@ -27,8 +33,10 @@ pub struct CcaSettings {
     pub max_dbm: i8,
 }
 
+/// How TX power steps down while every neighbour hears us well, and back up when one does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerSettings {
+    /// Adapt the TX power.
     pub enabled: bool,
     /// Lowest TX power register value; the configured power is the highest. If above the
     /// configured power, the power is never stepped down.
