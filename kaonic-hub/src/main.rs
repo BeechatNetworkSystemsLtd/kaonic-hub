@@ -328,7 +328,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         vpn_error: Default::default(),
         vpn_config: args.vpn.clone(),
         plugins: Default::default(),
-        commd: commd_addr(&args, dev).map(|addr| std::sync::Arc::new(kaonic_mesh::commd::Commd::new(addr))),
+        commd: commd_addr(&args, dev).map(|addr| std::sync::Arc::new(kaonic_mesh::commd::Commd::new(addr, concat!("kaonic-hub/", env!("CARGO_PKG_VERSION"))))),
     });
     // Before anything is stored with a time: a board without a battery clock boots unset.
     kaonic_hub::timesync::restore(&app).await;

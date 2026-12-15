@@ -744,7 +744,7 @@ async fn the_sub_ghz_filter_is_chosen_per_band_saved_and_handed_to_commd() {
     let fake = kaonic_mesh::commd::FakeCommd::spawn("127.0.0.1:0".parse().unwrap(), 2, r30_filters(), (863_000, 928_000))
         .await
         .unwrap();
-    let commd = Arc::new(kaonic_mesh::commd::Commd::new(fake.addr));
+    let commd = Arc::new(kaonic_mesh::commd::Commd::new(fake.addr, "kaonic-hub/test"));
     let mut hub = hub_with("filter", Some(commd));
 
     // Changing it is for the signed-in admin.
@@ -798,7 +798,7 @@ async fn the_sub_ghz_filter_is_chosen_per_band_saved_and_handed_to_commd() {
 async fn without_commd_the_filter_choice_is_kept_and_shown_unavailable() {
     // A port nobody answers on.
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let commd = Arc::new(kaonic_mesh::commd::Commd::new(silent.local_addr().unwrap()));
+    let commd = Arc::new(kaonic_mesh::commd::Commd::new(silent.local_addr().unwrap(), "kaonic-hub/test"));
     let mut hub = hub_with("filter-down", Some(commd));
     hub.set_up().await;
 
