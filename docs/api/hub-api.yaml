@@ -4181,7 +4181,7 @@ components:
           required: [enabled, min, down_margin_db, up_margin_db, down_every_secs, up_step, watch_secs, keep_mins, alone_secs]
           properties:
             enabled: { type: boolean }
-            min: { type: integer, minimum: 0, description: The lowest TX power register value; at most the band's TX power. }
+            min: { type: integer, minimum: 0, description: The lowest TX power register value. Above the band's TX power, the power is not stepped down. }
             down_margin_db: { type: integer }
             up_margin_db: { type: integer, description: Below down_margin_db. }
             down_every_secs: { type: integer, minimum: 10, maximum: 600 }

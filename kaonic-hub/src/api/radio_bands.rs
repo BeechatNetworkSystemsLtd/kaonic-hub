@@ -1190,6 +1190,15 @@ mod tests {
     }
 
     #[test]
+    fn lowering_the_power_below_adaptations_lowest_keeps_that_lowest() {
+        let mut now = BandConfig::default_for(false);
+        now.adapt.power.min = 6;
+        let lower = merge(input(r#"{"frequency_hz":2450000000,"channel_spacing_hz":200000,"channel":5,"modulation":{"kind":"ofdm","mcs":6,"option":1},"tx_power":3}"#), &now).unwrap();
+        assert_eq!((lower.tx_power, lower.adapt), (3, now.adapt));
+        assert!(lower.adapt.validate().is_empty());
+    }
+
+    #[test]
     fn views_name_the_radio_values() {
         let view = modulation_view(Modulation::Fsk { srate: 1, midx: 3, mord: 1, bt: 3, fec: true, dw: false, preamble: 8 });
         assert_eq!(view["symbol_rate_khz"], 100);

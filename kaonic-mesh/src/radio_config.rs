@@ -202,7 +202,7 @@ impl BandConfig {
         if self.frontend.agc_target > 7 {
             problems.push(("frontend.agc_target", "Use 0 to 7.".into()));
         }
-        problems.extend(self.adapt.validate(self.tx_power));
+        problems.extend(self.adapt.validate());
         problems
     }
 

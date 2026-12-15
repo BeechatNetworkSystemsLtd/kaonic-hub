@@ -30,7 +30,8 @@ pub struct CcaSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerSettings {
     pub enabled: bool,
-    /// The lowest TX power register value; the configured power is the highest.
+    /// Lowest TX power register value; the configured power is the highest. If above the
+    /// configured power, the power is never stepped down.
     pub min: u8,
     /// Step down when every neighbour hears us with more margin than this, dB.
     pub down_margin_db: u8,
@@ -127,9 +128,8 @@ impl Settings {
         }
     }
 
-    /// Problems by field (as the API names them), empty when the settings can run. `tx_power`
-    /// is the band's configured power, the highest adaptation uses.
-    pub fn validate(&self, tx_power: u8) -> Vec<(&'static str, String)> {
+    /// Problems by field (as the API names them), empty when the settings can run.
+    pub fn validate(&self) -> Vec<(&'static str, String)> {
         let mut problems = Vec::new();
         if !(1..=30).contains(&self.cca.offset_db) {
             problems.push(("adaptation.cca.offset_db", "Use 1 to 30 dB.".to_owned()));
@@ -138,9 +138,6 @@ impl Settings {
             problems.push(("adaptation.cca.max_dbm", format!("Use {CCA_FLOOR_DBM} to 4 dBm.")));
         }
         let power = &self.power;
-        if power.min > tx_power {
-            problems.push(("adaptation.power.min", format!("Use at most the band's TX power ({tx_power}).")));
-        }
         if power.up_margin_db >= power.down_margin_db {
             problems.push(("adaptation.power.up_margin_db", "Use less than the margin for stepping down, so the power cannot flap.".to_owned()));
         }
@@ -194,12 +191,12 @@ mod tests {
 
     #[test]
     fn settings_that_could_flap_or_exceed_the_band_are_refused() {
-        assert!(Settings::default().validate(10).is_empty());
+        assert!(Settings::default().validate().is_empty());
         let mut settings = Settings::default();
         settings.power.up_margin_db = 20;
-        settings.power.min = 12;
-        let fields: Vec<&str> = settings.validate(10).into_iter().map(|(field, _)| field).collect();
-        assert_eq!(fields, ["adaptation.power.min", "adaptation.power.up_margin_db"]);
+        settings.power.min = 31;
+        let fields: Vec<&str> = settings.validate().into_iter().map(|(field, _)| field).collect();
+        assert_eq!(fields, ["adaptation.power.up_margin_db"]);
     }
 
     #[test]
