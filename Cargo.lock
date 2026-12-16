@@ -701,12 +701,12 @@ dependencies = [
 [[package]]
 name = "kaonic-crc"
 version = "0.2.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 
 [[package]]
 name = "kaonic-fec"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 dependencies = [
  "kaonic-crc",
  "kaonic-frame",
@@ -715,7 +715,7 @@ dependencies = [
 [[package]]
 name = "kaonic-frame"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 
 [[package]]
 name = "kaonic-handshake"
@@ -851,7 +851,7 @@ version = "0.1.0"
 [[package]]
 name = "kaonic-net"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#01d4248a9af380365a1c0ac4db94b823cd1f0fb3"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 dependencies = [
  "kaonic-crc",
  "kaonic-fec",
