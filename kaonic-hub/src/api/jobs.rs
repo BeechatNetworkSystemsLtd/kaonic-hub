@@ -110,6 +110,13 @@ pub fn progress(app: &App, job: &Job, done: f32, detail: &str) -> Job {
     })
 }
 
+/// Progress with the result so far, for work whose result grows as it runs.
+pub fn progress_with(app: &App, job: &Job, done: f32, detail: &str, partial: serde_json::Value) -> Job {
+    let mut job = job.clone();
+    job.result = Some(partial);
+    progress(app, &job, done, detail)
+}
+
 pub fn finish(app: &App, job: &Job, result: serde_json::Value) -> Job {
     update(app, job.clone(), "done", |job| {
         job.progress = Some(1.0);
@@ -122,7 +129,7 @@ pub fn finish(app: &App, job: &Job, result: serde_json::Value) -> Job {
 static CANCELLING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 /// Kinds whose work can be stopped part way.
-const CANCELLABLE: [&str; 1] = ["node_update"];
+const CANCELLABLE: [&str; 2] = ["node_update", "speed_test"];
 
 pub fn is_cancelled(job: &Job) -> bool {
     is_cancelled_id(&job.id)
