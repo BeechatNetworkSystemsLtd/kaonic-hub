@@ -50,4 +50,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 http-body-util = "0.1"
+# Several nodes on the emulated radio in one test.
+kaonic-sim-air = { path = "../kaonic-sim-air" }
+reticulum = { workspace = true }
 tower = { version = "0.5", default-features = false, features = ["util"] }

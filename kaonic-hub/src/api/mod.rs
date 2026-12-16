@@ -7,9 +7,10 @@ mod events;
 mod forward;
 mod jobs;
 mod links;
-mod network;
+pub(crate) mod network;
 mod os;
 mod peers;
+mod ping;
 mod core_icons;
 mod logs;
 pub mod media;
@@ -23,6 +24,7 @@ pub mod radio_bands;
 pub(crate) mod radio_change;
 mod radio_test;
 mod remote;
+mod speed_test;
 mod ui;
 pub mod vpn;
 mod wifi;
@@ -37,10 +39,10 @@ use axum::{Extension, Router};
 use serde::de::DeserializeOwned;
 
 pub use account::{BOOT_IDENTITY, NODE_IDENTITY, TRUST_ALLOWLIST, TRUST_OWN, TRUST_ROOT};
-pub use account::{become_member, ensure_codename, is_set_up, node_info, our_admin};
+pub use account::{CODENAME, become_member, ensure_codename, is_set_up, node_info, our_admin};
 pub(crate) use device::schedule_factory_reset;
 pub use jobs::Jobs;
-pub use network::state as network_state;
+pub use network::{publish as publish_network, state as network_state};
 pub use peers::publish as publish_peer;
 
 use crate::app::App;
@@ -77,6 +79,7 @@ pub fn router(app: App) -> Router {
         .route("/system/time", get(device::time).put(device::set_time))
         .route("/system/time/sync", post(device::sync_time))
         .route("/system/services", get(device::services))
+        .route("/system/discovery", get(crate::mdns::get).patch(crate::mdns::patch))
         .route("/system/services/{unit}/restart", post(device::restart_service))
         .route("/system/report", get(report::get))
         .route("/system/logs", get(logs::tail))
@@ -104,6 +107,7 @@ pub fn router(app: App) -> Router {
             "/network",
             get(network::get_network).patch(network::patch_network),
         )
+        .route("/network/sharing", get(network::get_sharing).put(network::put_sharing))
         .route("/network/wifi", get(wifi::get_wifi))
         .route(
             "/network/wifi/scan",
@@ -128,9 +132,11 @@ pub fn router(app: App) -> Router {
         .route("/peers/{peer_id}/remote/ptt", patch(remote::ptt))
         .route("/peers/{peer_id}/remote/vpn/uplink", put(remote::uplink))
         .route("/peers/{peer_id}/remote/vpn/gateway", put(remote::gateway))
+        .route("/peers/{peer_id}/remote/network", get(remote::network).patch(remote::patch_network))
         .route("/peers/{peer_id}/remote/shell", get(remote::shell))
         .route("/peers/{peer_id}/remote/shell/ticket", post(remote::shell_ticket))
         .route("/peers/{peer_id}/remote/factory-reset", post(remote::factory_reset))
+        .route("/peers/{peer_id}/speed-test", post(speed_test::start))
         .route("/remote/jobs", post(remote::start_jobs))
         .route("/remote/packages", post(remote::upload_package))
         .route("/bearers", get(peers::bearers))
@@ -176,6 +182,7 @@ pub fn router(app: App) -> Router {
         .route("/vpn/gateway", put(vpn::put_gateway))
         .route("/vpn/forward", get(forward::get).put(forward::put))
         .route("/vpn/packets", get(vpn::packets))
+        .route("/vpn/ping", post(ping::ping))
         .route("/vpn/capture", get(vpn::capture_state).post(vpn::capture_start))
         .route("/vpn/capture/stop", post(vpn::capture_stop))
         .route("/vpn/capture/packets", get(vpn::capture_packets))

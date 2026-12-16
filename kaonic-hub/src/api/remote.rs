@@ -121,6 +121,111 @@ pub async fn gateway(State(app): State<App>, _: Admin, Path(id): Path<String>, J
     Ok(no_store(axum::Json(view)))
 }
 
+/// `PATCH /peers/{id}/remote/network` answers within this, inside the server's request deadline.
+const NETWORK_BUDGET: Duration = Duration::from_secs(26);
+/// Kept of it for signing an exit change, which may first wait for newer settings to arrive.
+const SIGN_RESERVE: Duration = Duration::from_secs(12);
+/// How long a node gets to show it heard an exit change before its state is read.
+const HEARD_WAIT: Duration = Duration::from_secs(6);
+
+/// A remote error as the network endpoints answer it: a node out of reach is 504
+/// `peer_unreachable`, a hub without the `network` op is 409 `peer_too_old`.
+fn network_error(error: ApiError) -> ApiError {
+    match error.code {
+        "peer_unreachable" | "peer_timeout" => ApiError::new(StatusCode::GATEWAY_TIMEOUT, "peer_unreachable", error.message),
+        _ if admin::unknown_op(&error) => ApiError::new(StatusCode::CONFLICT, "peer_too_old", "This node needs a hub update."),
+        _ => error,
+    }
+}
+
+/// `GET /peers/{id}/remote/network`: the node's `GET /network`.
+pub async fn network(State(app): State<App>, _: Viewer, Path(id): Path<String>) -> ApiResult<Response> {
+    let state = admin::request(&app, &id, json!({ "op": "network" })).await.map_err(network_error)?;
+    Ok(no_store(axum::Json(state)))
+}
+
+/// What would refuse `id` as a new exit, checked before anything is sent to it: the exits are
+/// full, or its hub has never shown that it knows network sharing.
+fn check_exit(app: &App, id: &str) -> ApiResult<()> {
+    let (exits, supported) = app.sharing.gossip.with(|engine| {
+        let exits: Vec<String> = engine.blob().map(|blob| blob.exits().iter().map(|exit| exit.to_hex()).collect()).unwrap_or_default();
+        (exits, engine.supports_sharing(id))
+    });
+    if exits.iter().any(|exit| exit == id) {
+        return Ok(());
+    }
+    if exits.len() >= kaonic_trust::netconf::MAX_EXITS {
+        return Err(ApiError::conflict(format!("The network has {} exits already: take one off first.", exits.len())));
+    }
+    if !supported {
+        return Err(crate::sharing::exit_unsupported(crate::sharing::codenames(app).get(id).map(String::as_str), id));
+    }
+    Ok(())
+}
+
+/// Signs `id` as an exit, or no longer one, on a task of its own: it runs to its end even if
+/// the request is dropped. The generation signed, if that changed anything; Err(None) when it
+/// is still signing after `limit`.
+async fn sign_exit(app: &App, id: &str, on: bool, limit: Duration) -> Result<Option<u64>, Option<ApiError>> {
+    let (app, id) = (app.clone(), id.to_owned());
+    let signing = tokio::spawn(async move {
+        let signed = crate::sharing::set_exit(&app, &id, on).await?;
+        if signed.is_some() {
+            audit(&app, "remote.network", format!("{id}: exit {}", if on { "on" } else { "off" })).await;
+        }
+        Ok::<_, ApiError>(signed)
+    });
+    match tokio::time::timeout(limit, signing).await {
+        Ok(Ok(signed)) => signed.map_err(Some),
+        Ok(Err(_)) => Err(Some(ApiError::internal())),
+        Err(_) => Err(None),
+    }
+}
+
+/// `PATCH /peers/{id}/remote/network`: as `PATCH /network` on the node. The node takes its part
+/// first, so a refusal changes nothing; making it the exit is signed here after that and
+/// spreads by itself. 202 with the admin's view when the exit is signed, or being signed, and
+/// the node's new state could not be read.
+pub async fn patch_network(State(app): State<App>, _: Admin, Path(id): Path<String>, Json(mut patch): Json<super::network::NetworkPatch>) -> ApiResult<Response> {
+    let deadline = Instant::now() + NETWORK_BUDGET;
+    let exit = patch.take_mesh_peers();
+    admin::manageable(&app, &id).await?;
+    if exit == Some(true) {
+        check_exit(&app, &id)?;
+    }
+    let mut state = None;
+    if !patch.is_empty() {
+        let limit = if exit.is_some() { NETWORK_BUDGET - SIGN_RESERVE } else { admin::TIMEOUT };
+        let op = json!({ "op": "network", "patch": serde_json::to_value(&patch)? });
+        state = Some(admin::request_within(&app, &id, op, limit).await.map_err(network_error)?);
+        audit(&app, "remote.network", id.clone()).await;
+    }
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let signed = match exit {
+        Some(on) => match sign_exit(&app, &id, on, left()).await {
+            Ok(signed) => signed,
+            Err(Some(error)) => return Err(error),
+            // Still signing: the change is on its way.
+            Err(None) => return Ok(super::network::accepted_view(&app).await),
+        },
+        None => None,
+    };
+    if let (None, Some(state)) = (signed, state) {
+        return Ok(no_store(axum::Json(state)));
+    }
+    // The node's answer should show the exit change applied: it reaches the node by itself.
+    if let Some(generation) = signed
+        && app.links.get().is_some_and(|links| links.established().contains(&id))
+    {
+        crate::sharing::heard_at_least(&app, &id, generation, HEARD_WAIT.min(left() / 2)).await;
+    }
+    match admin::request_within(&app, &id, json!({ "op": "network" }), left().min(admin::TIMEOUT)).await {
+        Ok(state) => Ok(no_store(axum::Json(state))),
+        Err(_) if signed.is_some() => Ok(super::network::accepted_view(&app).await),
+        Err(error) => Err(network_error(error)),
+    }
+}
+
 /* ── hub updates over the mesh ── */
 
 /// A hub package on the admin, gzipped for the radio.
@@ -435,4 +540,29 @@ pub async fn shell(State(app): State<App>, headers: HeaderMap, Path(id): Path<St
     admin::reachable(&app, &id).await?;
     let (cols, rows) = (query.cols.unwrap_or(80).clamp(10, 500), query.rows.unwrap_or(24).clamp(2, 500));
     Ok(upgrade.max_message_size(4096).on_upgrade(move |socket| admin::shell(app, id, caller, socket, cols, rows)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_errors_say_unreachable_or_too_old() {
+        let unreachable = network_error(ApiError::unavailable("peer_unreachable", "No link."));
+        assert_eq!((unreachable.status, unreachable.code), (StatusCode::GATEWAY_TIMEOUT, "peer_unreachable"));
+        let timeout = network_error(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "peer_timeout", "No answer."));
+        assert_eq!((timeout.status, timeout.code), (StatusCode::GATEWAY_TIMEOUT, "peer_unreachable"));
+        // What an older node answers for an op it does not know, as the admin reads it.
+        let old = network_error(ApiError::new(StatusCode::BAD_GATEWAY, "bad_request", "Whatever the node says."));
+        assert_eq!((old.status, old.code), (StatusCode::CONFLICT, "peer_too_old"));
+        let other = network_error(ApiError::new(StatusCode::BAD_GATEWAY, "remote_failed", "No."));
+        assert_eq!(other.code, "remote_failed");
+    }
+
+    #[test]
+    fn a_network_patch_leaves_time_to_sign_within_the_request_deadline() {
+        assert!(NETWORK_BUDGET < Duration::from_secs(30));
+        assert!(SIGN_RESERVE > 2 * crate::sharing::sync::PULL_TIMEOUT);
+        assert!(NETWORK_BUDGET - SIGN_RESERVE >= Duration::from_secs(10));
+    }
 }

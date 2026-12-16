@@ -85,6 +85,7 @@ fn args() -> Result<Args, String> {
         max_packet: 1900,
         limits: Default::default(),
         share: Default::default(),
+        managed: None,
         forward: kaonic_vpn::forward::defaults(),
     };
     let mut iter = std::env::args().skip(1);
@@ -233,6 +234,17 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::set_permissions(&args.run_dir, std::fs::Permissions::from_mode(0o711))?;
     }
     let dev = args.dev.is_some();
+    // First of all: after a reboot the hub's DHCP config in /etc has lost the files in /run it
+    // reads, and dnsmasq cannot serve with it.
+    if !dev && cfg!(target_os = "linux") {
+        let interfaces = kaonic_vpn::share::ShareSettings::default().lan_interfaces;
+        match tokio::task::spawn_blocking(move || kaonic_vpn::share::release_stale(&interfaces)).await {
+            Ok(Ok(true)) => log::info!("vpn: the DHCP config left from before the reboot is put back as the image has it"),
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Err(error) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+        }
+    }
 
     let store = kaonic_store::Store::open(&args.state_dir.join("hub.db"))?;
     // The radio chosen on the Radio page wins over --radio (the emulator's air keeps its own).
@@ -329,6 +341,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         vpn_config: args.vpn.clone(),
         plugins: Default::default(),
         commd: commd_addr(&args, dev).map(|addr| std::sync::Arc::new(kaonic_mesh::commd::Commd::new(addr, concat!("kaonic-hub/", env!("CARGO_PKG_VERSION"))))),
+        sharing: Default::default(),
     });
     // Before anything is stored with a time: a board without a battery clock boots unset.
     kaonic_hub::timesync::restore(&app).await;
@@ -340,7 +353,12 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         _ => app,
     };
     wifi_off_once(&app).await;
+    kaonic_hub::usb::restore(&app).await;
+    kaonic_hub::sharing::load(&app).await;
     background(app.clone());
+    if !dev {
+        kaonic_hub::mdns::spawn(&app, args.root.join("etc/avahi/services"), args.https.port());
+    }
     kaonic_hub::provision::serve(app.clone());
     kaonic_hub::api::boot::after_start();
     kaonic_hub::api::radio::spawn_producers(app.clone());
@@ -353,9 +371,22 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         kaonic_hub::timesync::spawn(&app);
         kaonic_hub::adapt::spawn_reports(&app);
         let _ = app.ptt.set(kaonic_hub::ptt::Ptt::start(&app, args.ptt_udp_port).await);
+        kaonic_hub::sharing::spawn(&app);
         if let Some(config) = app.vpn_config.clone() {
             let config = kaonic_hub::api::vpn::with_stored_share(&app, config).await;
+            let config = kaonic_hub::sharing::with_managed(&app, config).await;
             kaonic_hub::secure::start_vpn(&app, config).await;
+        }
+        kaonic_hub::sharing::apply(&app).await;
+    }
+    // Without the VPN nothing keeps the DHCP and firewall set-up a hub that ran before left.
+    if app.vpn.get().is_none() && !dev && cfg!(target_os = "linux") {
+        let tun = app.vpn_config.as_ref().map_or_else(|| "kaonic0".to_owned(), |config| config.interface.clone());
+        let interfaces = kaonic_hub::api::vpn::current_share(&app).await.lan_interfaces;
+        match tokio::task::spawn_blocking(move || kaonic_vpn::share::release_system(&tun, &interfaces)).await {
+            Ok(Err(error)) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Err(error) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Ok(Ok(())) => {}
         }
     }
     // The plugin API's sockets and the mesh bridge, on the links if they run.
@@ -556,13 +587,7 @@ fn background(app: App) {
         loop {
             match events.recv().await {
                 Ok(event) if event.kind == "wifi.changed" => {
-                    if let Ok(wifi) = network_app.wifi.get().await {
-                        network_app.bus.publish(
-                            "network",
-                            "network.changed",
-                            kaonic_hub::api::network_state(&wifi),
-                        );
-                    }
+                    kaonic_hub::api::publish_network(&network_app).await;
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return,
