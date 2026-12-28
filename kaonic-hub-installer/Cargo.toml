@@ -1,6 +1,6 @@
 [package]
 name = "kaonic-hub-installer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Installs, runs and upgrades Kaonic plugins; driven by kaonic-hub over loopback"
 edition.workspace = true
 rust-version.workspace = true

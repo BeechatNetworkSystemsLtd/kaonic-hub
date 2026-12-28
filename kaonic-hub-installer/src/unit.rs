@@ -43,7 +43,8 @@ pub fn render(manifest: &Manifest, uid: u32, paths: &Paths) -> String {
     line("[Service]");
     line("Type=simple");
     line(&format!("ExecStart={exec}"));
-    line(&format!("WorkingDirectory={}", quote(&data.to_string_lossy())));
+    // systemd takes this path as it is written: quotes would make it "not absolute".
+    line(&format!("WorkingDirectory={}", data.to_string_lossy().replace('%', "%%")));
     line(&format!("Environment=KAONIC_PLUGIN_ID={id}"));
     line(&format!("Environment={}", quote(&format!("KAONIC_PLUGIN_DIR={}", dir.to_string_lossy()))));
     line(&format!("Environment={}", quote(&format!("KAONIC_PLUGIN_TOKEN={}", dir.join("token").to_string_lossy()))));
@@ -177,6 +178,14 @@ mod tests {
         assert!(unit.contains("\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\n"), "defaults");
         assert!(!unit.contains("MemoryMax") && !unit.contains("Nice="));
         assert!(!unit.contains("audio"));
+    }
+
+    #[test]
+    fn the_working_directory_is_not_quoted() {
+        let unit = render(&manifest(""), 61_000, &paths());
+        assert!(unit.contains("\nWorkingDirectory=/t/plugins/sample/data\n"), "{unit}");
+        let unit = render(&manifest(""), 61_000, &Paths::under(std::path::Path::new("/t%h")));
+        assert!(unit.contains("\nWorkingDirectory=/t%%h/plugins/sample/data\n"), "{unit}");
     }
 
     #[test]
