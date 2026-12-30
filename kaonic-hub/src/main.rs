@@ -143,12 +143,18 @@ fn args() -> Result<Args, String> {
     if args.setup_interfaces.is_empty() {
         args.setup_interfaces = vec!["br0".into(), "usb0".into()];
     }
-    // The management ports kept off the tunnel are the ones this hub listens on.
-    vpn.limits.protected_tcp = std::iter::once(args.https.port()).chain(args.http.map(|http| http.port())).collect();
-    vpn.limits.protected_udp = vec![args.ptt_udp_port];
+    // Kept off the tunnel: the ports this hub listens on and those of the node's other services.
+    vpn.limits.protected_tcp = std::iter::once(args.https.port()).chain(args.http.map(|http| http.port())).chain(NODE_TCP).collect();
+    vpn.limits.protected_udp = std::iter::once(args.ptt_udp_port).chain(NODE_UDP).collect();
     args.vpn = vpn_on.then_some(vpn);
     Ok(args)
 }
+
+/// The node's own services, not for mesh members: SSH, rpcbind, iiod, the factory service and the
+/// radio daemon.
+const NODE_TCP: [u16; 5] = [22, 111, 30431, 50011, 50051];
+/// rpcbind and the radio daemon.
+const NODE_UDP: [u16; 2] = [111, 9090];
 
 /// Where kaonic-commd listens: `--commd`, else this device's own unless `--dev` or `--no-commd`.
 fn commd_addr(args: &Args, dev: bool) -> Option<SocketAddr> {

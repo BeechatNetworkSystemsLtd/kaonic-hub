@@ -1,6 +1,8 @@
-//! Blocks this hub's management ports on the tunnel: the web UI and API (TCP 80, 443) and
-//! PTT audio (UDP 8781). Clients behind other nodes can reach the advertised networks, but
-//! not this hub's management.
+//! Blocks this node's management ports on the tunnel. Clients behind other nodes can reach the
+//! advertised networks, but not what manages this node.
+//!
+//! For TCP only new connections are dropped, so replies to a connection this node opened from one
+//! of these port numbers still arrive.
 //!
 //! Uses nftables if `nft` exists, else iptables. Running it again replaces the rules.
 //! Blocking: call it off the async runtime.
@@ -22,7 +24,7 @@ pub fn nft_script(interface: &str, tcp: &[u16], udp: &[u16]) -> String {
     let ports = |ports: &[u16]| ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
     let mut script = format!("table inet {TABLE} {{\n  chain input {{\n    type filter hook input priority -10; policy accept;\n");
     if !tcp.is_empty() {
-        script += &format!("    iifname \"{interface}\" tcp dport {{ {} }} drop\n", ports(tcp));
+        script += &format!("    iifname \"{interface}\" tcp dport {{ {} }} tcp flags & (syn | ack) == syn drop\n", ports(tcp));
     }
     if !udp.is_empty() {
         script += &format!("    iifname \"{interface}\" udp dport {{ {} }} drop\n", ports(udp));
@@ -33,10 +35,11 @@ pub fn nft_script(interface: &str, tcp: &[u16], udp: &[u16]) -> String {
 /// The iptables commands: create and flush our chain, then add the drop rules.
 pub fn iptables_commands(interface: &str, tcp: &[u16], udp: &[u16]) -> Vec<Vec<String>> {
     let mut commands: Vec<Vec<String>> = vec![vec!["-N".into(), CHAIN.into()], vec!["-F".into(), CHAIN.into()]];
-    for (proto, ports) in [("tcp", tcp), ("udp", udp)] {
-        for port in ports {
-            commands.push(["-A", CHAIN, "-i", interface, "-p", proto, "--dport", &port.to_string(), "-j", "DROP"].map(String::from).to_vec());
-        }
+    for port in tcp {
+        commands.push(["-A", CHAIN, "-i", interface, "-p", "tcp", "--syn", "--dport", &port.to_string(), "-j", "DROP"].map(String::from).to_vec());
+    }
+    for port in udp {
+        commands.push(["-A", CHAIN, "-i", interface, "-p", "udp", "--dport", &port.to_string(), "-j", "DROP"].map(String::from).to_vec());
     }
     commands
 }
@@ -88,13 +91,13 @@ mod tests {
     fn the_rules_name_only_the_tunnel_and_the_given_ports() {
         let script = nft_script("kaonic0", &[80, 443], &[8781]);
         assert!(script.contains("table inet kaonic_vpn"));
-        assert!(script.contains("iifname \"kaonic0\" tcp dport { 80, 443 } drop"));
+        assert!(script.contains("iifname \"kaonic0\" tcp dport { 80, 443 } tcp flags & (syn | ack) == syn drop"));
         assert!(script.contains("iifname \"kaonic0\" udp dport { 8781 } drop"));
         assert!(!nft_script("kaonic0", &[], &[8781]).contains("tcp"));
         let commands = iptables_commands("kaonic0", &[443], &[8781]);
         assert_eq!(commands[0], vec!["-N", "KAONIC_VPN"]);
         assert_eq!(commands[1], vec!["-F", "KAONIC_VPN"]);
-        assert_eq!(commands[2].join(" "), "-A KAONIC_VPN -i kaonic0 -p tcp --dport 443 -j DROP");
+        assert_eq!(commands[2].join(" "), "-A KAONIC_VPN -i kaonic0 -p tcp --syn --dport 443 -j DROP");
         assert_eq!(commands[3].join(" "), "-A KAONIC_VPN -i kaonic0 -p udp --dport 8781 -j DROP");
     }
 }
