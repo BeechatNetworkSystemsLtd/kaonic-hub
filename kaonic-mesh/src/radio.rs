@@ -317,9 +317,17 @@ impl PacketSocket {
         }
     }
 
+    /// The driver only tells how it heard its latest frame, so with another one already waiting
+    /// the reading may belong to that one, and there is none for this frame.
     fn last_rssi(&self) -> Option<i8> {
         let value: i32 = std::fs::read_to_string(&self.rssi_path).ok()?.trim().parse().ok()?;
-        rssi_reading(value)
+        if self.frame_waiting() { None } else { rssi_reading(value) }
+    }
+
+    fn frame_waiting(&self) -> bool {
+        let mut poll = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one initialised pollfd, valid during the call, which does not wait.
+        unsafe { libc::poll(&mut poll, 1, 0) > 0 }
     }
 }
 

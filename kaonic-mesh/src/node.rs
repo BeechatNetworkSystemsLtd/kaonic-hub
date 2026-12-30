@@ -13,9 +13,11 @@ use reticulum::transport::{GroupRelayConfig, GroupRelayStats, NetworkProfile, Ti
 use tokio::sync::broadcast;
 
 use crate::announce::{self, Announced, NodeInfo};
-use crate::iface::{Counters, Neighbours, RadioInterface};
+use crate::iface::{Counters, Neighbours, RadioInterface, Urgent, Voice};
 use crate::radio::RadioSocket;
+use crate::radio_config::Tuning;
 use crate::settings::RadioSettings;
+use crate::signal::Signals;
 use crate::traffic::Traffic;
 
 pub const APP_NAME: &str = "kaonic";
@@ -23,8 +25,32 @@ pub const ASPECT: &str = "node";
 /// A node that heard nothing for this long was cut off. It announces soon after it hears
 /// the air again ([`Mesh::announce_soon`]), so peers relink at once.
 const SILENCE: Duration = Duration::from_secs(15);
-/// Announces out of turn are sent at most this often.
+/// Two announces out of turn are sent at most this often, as two relays may fail in a row.
 const EARLY_ANNOUNCE_EVERY: Duration = Duration::from_secs(60);
+/// The least time between two announces out of turn.
+const EARLY_ANNOUNCE_GAP: Duration = Duration::from_secs(10);
+
+/// Limits announces out of turn. One that is not allowed yet is sent later, not dropped:
+/// peers may be waiting for it to find this node's path.
+#[derive(Default)]
+struct EarlyAnnounces {
+    /// The last two, newest first.
+    sent: [Option<Instant>; 2],
+    wanted: bool,
+}
+
+impl EarlyAnnounces {
+    /// Whether a wanted announce goes out now.
+    fn take(&mut self, now: Instant) -> bool {
+        let within = |at: Option<Instant>, time| at.is_some_and(|at| now.duration_since(at) < time);
+        if !self.wanted || within(self.sent[0], EARLY_ANNOUNCE_GAP) || within(self.sent[1], EARLY_ANNOUNCE_EVERY) {
+            return false;
+        }
+        self.sent = [Some(now), self.sent[0]];
+        self.wanted = false;
+        true
+    }
+}
 
 /// GROUP packets are relayed only while they have travelled fewer hops than this (a relay
 /// counts): three relays, so a packet reaches four hops out, as push-to-talk's ttl 4 did.
@@ -47,8 +73,9 @@ pub struct MeshConfig {
     /// A node not heard from for this long is out of range: a few announce intervals, so one
     /// lost announce does not take a node offline.
     pub offline_secs: u64,
-    /// Applied to the radio before the mesh starts; None leaves the driver as it is.
-    pub settings: Option<crate::settings::RadioSettings>,
+    /// What the radio runs. OFDM settings are applied before the mesh starts, another modulation
+    /// is already set; None leaves the driver as it is.
+    pub settings: Option<Tuning>,
     /// A node not heard from for this long is forgotten (peer table and destination).
     pub forget_secs: u64,
     /// At most this many nodes are remembered; past it the longest unheard go first. Every
@@ -57,8 +84,8 @@ pub struct MeshConfig {
     /// Keepalive interval of each link, sent by the opener and answered by the peer: two
     /// frames per link and interval when idle.
     pub keepalive_secs: u64,
-    /// A link that heard nothing from its peer for this long is closed and opened again;
-    /// at least `keepalive_secs` + 4.
+    /// A link that heard nothing from its peer for this long is closed and opened again, later
+    /// on a busy channel; at least `keepalive_secs` + 4.
     pub link_dead_secs: u64,
 }
 
@@ -95,7 +122,10 @@ pub struct Mesh {
     counters: Arc<Mutex<Counters>>,
     traffic: Arc<Traffic>,
     /// What the driver has: read when the mesh started, updated when the band is reconfigured.
-    settings: Mutex<Option<RadioSettings>>,
+    tuning: Arc<Mutex<Option<Tuning>>>,
+    signals: Arc<Signals>,
+    voice: Arc<Voice>,
+    urgent: Arc<Urgent>,
     /// TX power set by adaptation in place of the settings' own, while it differs.
     adapted_tx_power: Mutex<Option<u8>>,
     info: Arc<Mutex<NodeInfo>>,
@@ -111,38 +141,37 @@ pub struct Mesh {
     heard: Mutex<HashMap<String, Instant>>,
     /// Each peer's boot id and when (here) that start of it began.
     starts: Mutex<HashMap<String, (u32, Instant)>>,
+    /// When anything was last heard on the air, to a second or so.
+    air_heard: Mutex<Instant>,
     /// Wakes the announcer for an announce out of turn, and when it last was.
     early: Arc<tokio::sync::Notify>,
-    last_early: Mutex<Option<Instant>>,
+    early_announces: Mutex<EarlyAnnounces>,
 }
 
-/// Link timers for a shared, lossy, half-duplex radio. Reticulum's defaults (a keepalive
-/// every 5 s, closed after 15 s without one) cost a frame per link every 5 s and close links
-/// whenever two keepalives in a row are lost.
-///
-/// With the defaults (10 s, 20 s): a keepalive every 10 s (±10 %); stale after 12 s of
-/// silence, then a probe every 2 s; closed 20 s after the peer was last heard. The other
-/// side closes after 24 s. An unanswered link request is repeated after 3 s, then 6 and 8 s.
+/// Reticulum's own keepalives and link timeout, for links the mesh does not manage and as a
+/// safety net for those it does: longer than the mesh ever waits.
+const NET_KEEP: Duration = Duration::from_secs(60);
+const NET_STALE: Duration = Duration::from_secs(120);
+const NET_CLOSE: Duration = Duration::from_secs(30);
+
+/// Transport timers for a shared, lossy, half-duplex radio. An unanswered link request is
+/// repeated after 3 s, then 6 and 8 s.
 ///
 /// Neighbours hear an announce at the same moment, so rebroadcasts wait up to 0.5 s and path
 /// responses up to 1.5 s, and link timers vary by 10 %; otherwise relays that cannot hear
 /// each other collide. A path not refreshed for 10 minutes takes an older announce, from a
 /// node that rebooted with its clock behind.
-fn radio_timers(config: &MeshConfig) -> TimerConfig {
-    let keep = config.keepalive_secs.max(1);
-    let dead = config.link_dead_secs.max(keep + 4);
-    let stale = Duration::from_secs(keep + 2);
-    let close = Duration::from_secs(dead) - stale;
+fn radio_timers() -> TimerConfig {
     TimerConfig {
-        out_link_keep: Duration::from_secs(keep),
-        out_link_stale: stale,
-        out_link_close: close,
-        out_link_probe: (close / 4).max(Duration::from_secs(1)),
+        out_link_keep: NET_KEEP,
+        out_link_stale: NET_STALE,
+        out_link_close: NET_CLOSE,
+        out_link_probe: NET_CLOSE / 4,
         // a lost request costs 3 s, not 6; a peer out of reach one request every 8 s
         out_link_repeat: Duration::from_secs(3),
         out_link_repeat_max: Duration::from_secs(8),
-        in_link_stale: Duration::from_secs(dead - 4),
-        in_link_close: Duration::from_secs(8),
+        in_link_stale: NET_STALE,
+        in_link_close: NET_CLOSE,
         jitter_percent: 10,
         rebroadcast_window: Duration::from_millis(500),
         path_response_window: Duration::from_millis(1500),
@@ -162,11 +191,13 @@ fn now() -> i64 {
 impl Mesh {
     /// Starts the transport on the radio and begins announcing. Must run inside a tokio runtime.
     pub async fn start(identity: PrivateIdentity, info: NodeInfo, config: MeshConfig) -> std::io::Result<Arc<Self>> {
-        let settings = if crate::radio::is_emulated(&config.radio) {
+        let tuning = if crate::radio::is_emulated(&config.radio) {
             // The air emulator has no driver to set; it times frames like the fielded default.
-            Some(config.settings.unwrap_or_else(crate::settings::RadioSettings::sub_ghz_default))
+            Some(config.settings.unwrap_or_else(|| Tuning::Ofdm(RadioSettings::sub_ghz_default())))
+        } else if let Some(other @ Tuning::Other(_)) = config.settings {
+            Some(other)
         } else {
-            if let Some(settings) = &config.settings {
+            if let Some(Tuning::Ofdm(settings)) = &config.settings {
                 let written = crate::settings::apply(&crate::settings::sysfs_dir(&config.radio), settings)?;
                 if !written.is_empty() {
                     log::info!("radio {}: set {}", config.radio, written.join(", "));
@@ -175,13 +206,14 @@ impl Mesh {
             crate::settings::read(&crate::settings::sysfs_dir(&config.radio))
                 .inspect_err(|error| log::warn!("radio {}: cannot read its settings: {error}", config.radio))
                 .ok()
+                .map(Tuning::Ofdm)
         };
         let socket = RadioSocket::open(&config.radio)?;
         let identity_hash = hex(identity.address_hash());
         let mut transport = TransportConfig::new("kaonic-hub", &identity)
             .set_retransmit(true)
             .set_network_profile(NetworkProfile::MultiHop)
-            .set_timer_config(radio_timers(&config))
+            .set_timer_config(radio_timers())
             // a stale link still carries data, and its path is replaced or asked for again
             .set_link_recovery(true)
             // GROUP packets (push-to-talk, plugin broadcasts) reach nodes several hops away:
@@ -193,13 +225,17 @@ impl Mesh {
         let own_destination = destination.lock().await.desc.address_hash;
 
         let neighbours: Neighbours = Arc::default();
+        let signals: Arc<Signals> = Arc::default();
         let counters: Arc<Mutex<Counters>> = Arc::default();
         let traffic: Arc<Traffic> = Arc::default();
+        let tuning = Arc::new(Mutex::new(tuning));
+        let voice: Arc<Voice> = Arc::default();
+        let urgent: Arc<Urgent> = Arc::default();
         transport
             .iface_manager()
             .lock()
             .await
-            .spawn(RadioInterface::new(socket, neighbours.clone(), counters.clone(), traffic.clone(), settings), RadioInterface::spawn);
+            .spawn(RadioInterface::new(socket, neighbours.clone(), signals.clone(), counters.clone(), traffic.clone(), tuning.clone(), voice.clone(), urgent.clone()), RadioInterface::spawn);
 
         let (updates, _) = broadcast::channel(64);
         let mesh = Arc::new(Self {
@@ -210,7 +246,10 @@ impl Mesh {
             destinations: Arc::default(),
             counters,
             traffic,
-            settings: Mutex::new(settings),
+            tuning,
+            signals,
+            voice,
+            urgent,
             adapted_tx_power: Mutex::new(None),
             info: Arc::new(Mutex::new(info)),
             updates,
@@ -220,8 +259,9 @@ impl Mesh {
             started: Instant::now(),
             heard: Mutex::default(),
             starts: Mutex::default(),
+            air_heard: Mutex::new(Instant::now()),
             early: Arc::new(tokio::sync::Notify::new()),
-            last_early: Mutex::default(),
+            early_announces: Mutex::default(),
         });
 
         // Announce now, again after about 5 and 15 s (neighbours learn a restarted node quickly
@@ -232,6 +272,9 @@ impl Mesh {
         let announcing = tokio::spawn(async move {
             let mut quick = [5, 10].into_iter();
             loop {
+                // Any announce serves those who wanted one. Cleared before the info is read, so a
+                // change made meanwhile still gets its own.
+                announcer.early_announces.lock().expect("early lock").wanted = false;
                 let boot = announce::Boot { id: announcer.boot_id, uptime_secs: u32::try_from(announcer.started.elapsed().as_secs()).unwrap_or(u32::MAX) };
                 let data = announce::encode_with_boot(&announcer.info.lock().expect("info lock"), Some(boot));
                 announcer.transport.lock().await.send_announce(&destination, Some(&data)).await;
@@ -252,6 +295,7 @@ impl Mesh {
             let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
+                watcher.announce_if_wanted();
                 if ticks % NEIGHBOURS_EVERY == 0 {
                     watcher.update_group_neighbours().await;
                 }
@@ -265,6 +309,7 @@ impl Mesh {
                 }
                 let silent = last.1.elapsed() >= SILENCE;
                 last = (heard, Instant::now());
+                *watcher.air_heard.lock().expect("air lock") = last.1;
                 if silent {
                     log::debug!("mesh: hearing the air again after {} s of silence", SILENCE.as_secs());
                     watcher.announce_soon();
@@ -292,7 +337,10 @@ impl Mesh {
                     (id, destination.desc.address_hash)
                 };
                 // The name tells a hub from anything else that happens to announce.
-                let announced = announce::decode(event.app_data.as_slice());
+                // An answer to a path request says nothing: what the peer last said stays.
+                let said = event.app_data.as_slice();
+                let known = if said.is_empty() { listener.peers.lock().expect("peers lock").get(&id).map(|peer| peer.announced.clone()) } else { None };
+                let announced = known.unwrap_or_else(|| announce::decode(said));
                 listener.heard.lock().expect("heard lock").insert(id.clone(), Instant::now());
                 if let Some(boot) = announce::boot_of(event.app_data.as_slice()) {
                     listener.note_boot(&id, boot);
@@ -334,15 +382,22 @@ impl Mesh {
         self.transport.lock().await.iface_manager().lock().await.shutdown();
     }
 
-    /// Announces within a second or two, at most once per `EARLY_ANNOUNCE_EVERY`, so relays
-    /// and peers learn this node's path again.
+    /// Announces within a second or two, so relays and peers learn this node's path again;
+    /// later if it announced out of turn just before.
     pub fn announce_soon(&self) {
-        let mut last = self.last_early.lock().expect("early lock");
-        if last.is_some_and(|at| at.elapsed() < EARLY_ANNOUNCE_EVERY) {
-            return;
+        self.early_announces.lock().expect("early lock").wanted = true;
+        self.announce_if_wanted();
+    }
+
+    /// Whether this node hears nobody now, so nobody is likely to hear it.
+    pub(crate) fn is_cut_off(&self) -> bool {
+        self.air_heard.lock().expect("air lock").elapsed() >= SILENCE
+    }
+
+    fn announce_if_wanted(&self) {
+        if self.early_announces.lock().expect("early lock").take(Instant::now()) {
+            self.early.notify_one();
         }
-        *last = Some(Instant::now());
-        self.early.notify_one();
     }
 
     /// When `peer` announced from a new start (or the first time): when that start began here.
@@ -412,6 +467,35 @@ impl Mesh {
         self.destinations.lock().expect("destinations lock").get(id).copied()
     }
 
+    /// Counts what comes straight from the other end of `link` as the peer's signal, until
+    /// [`Self::forget_link_signal`].
+    pub(crate) fn link_signal(&self, link: AddressHash, id: &str) {
+        if let Some(desc) = self.destination_of(id) {
+            self.signals.add_link(link, desc.address_hash);
+        }
+    }
+
+    /// A packet on `link` proved genuine: how it was heard counts.
+    pub(crate) fn link_signal_proven(&self, link: &AddressHash) {
+        self.signals.link_proven(link, Instant::now());
+    }
+
+    pub(crate) fn forget_link_signal(&self, link: &AddressHash) {
+        self.signals.remove_link(link);
+    }
+
+    /// Whether the peer itself is heard, but too weakly for a link to rely on.
+    pub fn hears_weakly(&self, id: &str) -> bool {
+        let rssi = self.destination_of(id).and_then(|desc| self.signals.of(&desc.address_hash));
+        rssi.is_some_and(|rssi| self.tuning().is_some_and(|tuning| tuning.is_weak(rssi)))
+    }
+
+    /// Whether the peer itself is heard, and well enough for a link to rely on.
+    pub(crate) fn hears_well(&self, id: &str) -> bool {
+        let rssi = self.destination_of(id).and_then(|desc| self.signals.typical(&desc.address_hash));
+        rssi.is_some_and(|rssi| self.tuning().is_some_and(|tuning| !tuning.is_weak(rssi)))
+    }
+
     /// The peer's public keys as it announced them: X25519 then Ed25519.
     pub fn public_keys(&self, id: &str) -> Option<([u8; 32], [u8; 32])> {
         let desc = self.destination_of(id)?;
@@ -455,9 +539,18 @@ impl Mesh {
         self.info.lock().expect("info lock").clone()
     }
 
-    /// What the next announces say (new codename, provisioned…).
+    /// What this node announces (new codename, provisioned…). A change goes out within a second
+    /// or two: until then others take this node for what it was.
     pub fn set_info(&self, info: NodeInfo) {
-        *self.info.lock().expect("info lock") = info;
+        let old = std::mem::replace(&mut *self.info.lock().expect("info lock"), info.clone());
+        if old != info {
+            self.announce_soon();
+        }
+    }
+
+    pub(crate) fn link_timers(&self) -> crate::liveness::Timers {
+        let keep = self.config.keepalive_secs.max(1);
+        crate::liveness::Timers { keep: Duration::from_secs(keep), dead: Duration::from_secs(self.config.link_dead_secs.max(keep + 4)) }
     }
 
     pub fn counters(&self) -> Counters {
@@ -474,8 +567,24 @@ impl Mesh {
         &self.config.radio
     }
 
+    /// The mesh radio's OFDM settings; None in another modulation.
     pub fn radio_settings(&self) -> Option<RadioSettings> {
-        *self.settings.lock().expect("settings lock")
+        self.tuning().and_then(|tuning| tuning.settings())
+    }
+
+    /// What the mesh radio runs, when known.
+    pub fn tuning(&self) -> Option<Tuning> {
+        *self.tuning.lock().expect("tuning lock")
+    }
+
+    pub(crate) fn urgent(&self) -> &Urgent {
+        &self.urgent
+    }
+
+    /// Someone of our network talks, here or heard: bulk makes room for a moment. Only for voice
+    /// that was sent here or passed its checks, so nobody else can hold bulk back.
+    pub fn note_voice(&self) {
+        self.voice.note(Instant::now());
     }
 
     /// Puts the mesh radio back on the settings it was given when something else changed them.
@@ -504,8 +613,8 @@ impl Mesh {
 
     /// After the mesh band was reconfigured (frequency, bit rate for airtime). Called before the
     /// new settings are written, so the mesh does not set the old ones back meanwhile.
-    pub fn set_radio_settings(&self, settings: Option<RadioSettings>) {
-        *self.settings.lock().expect("settings lock") = settings;
+    pub fn set_tuning(&self, tuning: Option<Tuning>) {
+        *self.tuning.lock().expect("tuning lock") = tuning;
     }
 
     /// The node whose announced destination this is (this node's own included).
@@ -519,5 +628,25 @@ impl Mesh {
 
     pub fn transport(&self) -> &Arc<tokio::sync::Mutex<Transport>> {
         &self.transport
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_announces_are_limited_but_not_dropped() {
+        let (mut early, start) = (EarlyAnnounces::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(!early.take(at(0)), "nobody wants one");
+        early.wanted = true;
+        assert!(early.take(at(0)));
+        early.wanted = true;
+        assert!(!early.take(at(5)), "too soon after the last");
+        assert!(early.take(at(10)), "the waiting one goes out");
+        early.wanted = true;
+        assert!(!early.take(at(59)), "two a minute");
+        assert!(early.take(at(60)));
     }
 }

@@ -13,7 +13,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::settings::RadioSettings;
+use crate::settings::{OFDM_OVERHEAD_US, RadioSettings};
 
 /// Frequency ranges: the sub-GHz transceiver covers 389.5–510 and 779–1020 MHz.
 pub const SUB_GHZ_RANGES: [(u64, u64); 2] = [(389_500_000, 510_000_000), (779_000_000, 1_020_000_000)];
@@ -31,6 +31,10 @@ const SPACING_MAX: u32 = 6_375_000;
 pub const TX_POWER_REGISTER_MAX: u8 = 31;
 /// MR-OFDM MCS 0 to 6.
 pub const OFDM_MCS_COUNT: usize = 7;
+/// The BT index 4-FSK needs (2.0).
+const FSK4_BT: u8 = 3;
+/// The rate mode that exists only at 2000 kchip/s.
+const QPSK_FASTEST_MODE: u8 = 4;
 /// MR-O-QPSK rate modes 0 to 4.
 pub const QPSK_RATE_MODE_COUNT: usize = 5;
 /// MR-FSK symbol rates 0 to 5 (50 to 400 ksymbol/s).
@@ -116,6 +120,121 @@ pub enum Modulation {
         /// Preamble length.
         preamble: u16,
     },
+}
+
+impl Modulation {
+    /// The PHY bit rate; a low guess for combinations the radio does not have.
+    pub fn bit_rate_bps(self) -> u32 {
+        const UNKNOWN: u32 = 50_000;
+        /// By chip rate and rate mode.
+        const QPSK_BPS: [[u32; QPSK_RATE_MODE_COUNT]; 4] = [
+            [6_250, 12_500, 25_000, 50_000, 0],
+            [12_500, 25_000, 50_000, 100_000, 0],
+            [31_250, 125_000, 250_000, 500_000, 0],
+            [31_250, 125_000, 250_000, 500_000, 1_000_000],
+        ];
+        match self {
+            Self::Off => UNKNOWN,
+            Self::Ofdm { mcs, opt } => RadioSettings { ofdm_mcs: mcs, ofdm_opt: opt, ..RadioSettings::sub_ghz_default() }.bit_rate().unwrap_or(UNKNOWN),
+            Self::Qpsk { fchip, mode } => {
+                let rate = QPSK_BPS.get(usize::from(fchip)).and_then(|modes| modes.get(usize::from(mode)));
+                rate.copied().filter(|rate| *rate > 0).unwrap_or(UNKNOWN)
+            }
+            Self::Fsk { srate, mord, fec, .. } => {
+                let bits = fsk_symbol_rate(srate) * if mord == 1 { 2 } else { 1 };
+                if fec { bits / 2 } else { bits }
+            }
+        }
+    }
+
+    /// The weakest signal the radio still receives 9 of 10 frames at, in dBm (typical, sub-GHz);
+    /// a cautious value for combinations the radio does not have.
+    pub fn sensitivity_dbm(self) -> i8 {
+        const UNKNOWN: i8 = -95;
+        /// By option and MCS.
+        const OFDM: [[i8; OFDM_MCS_COUNT]; 4] = [
+            [-109, -109, -107, -104, -101, -97, -92],
+            [-111, -111, -108, -106, -104, -101, -96],
+            [-113, -113, -109, -107, -106, -102, -97],
+            [-111, -111, -111, -109, -108, -105, -101],
+        ];
+        /// By chip rate and rate mode.
+        const QPSK: [[i8; QPSK_RATE_MODE_COUNT]; 4] = [
+            [-123, -121, -119, -117, UNKNOWN],
+            [-121, -119, -116, -115, UNKNOWN],
+            [-117, -112, -110, -108, UNKNOWN],
+            [-116, -110, -108, -107, -106],
+        ];
+        /// By symbol rate, without FEC, for 2-FSK and 4-FSK; estimated where the datasheet has none.
+        const FSK: [[i8; FSK_SYMBOL_RATE_COUNT]; 2] = [[-109, -103, -102, -102, -100, -98], [-102, -99, -97, -96, -94, -92]];
+        const FSK_FEC_GAIN: i8 = 5;
+        let at = |row: Option<&[i8]>, column: u8| row.and_then(|row| row.get(usize::from(column))).copied().unwrap_or(UNKNOWN);
+        match self {
+            Self::Off => UNKNOWN,
+            Self::Ofdm { mcs, opt } => at(OFDM.get(usize::from(opt)).map(|row| &row[..]), mcs),
+            Self::Qpsk { fchip, mode } => at(QPSK.get(usize::from(fchip)).map(|row| &row[..]), mode),
+            Self::Fsk { srate, mord, fec, .. } => at(FSK.get(usize::from(mord)).map(|row| &row[..]), srate) - if fec { FSK_FEC_GAIN } else { 0 },
+        }
+    }
+
+    /// Estimated time on air of a frame of `bytes`, in microseconds.
+    pub fn airtime_us(self, bytes: usize) -> u64 {
+        /// About what the O-QPSK preamble and header take, by chip rate.
+        const QPSK_OVERHEAD_US: [u64; 4] = [19_000, 9_500, 5_400, 5_400];
+        /// FSK start-of-frame delimiter and header.
+        const FSK_HEADER_BYTES: usize = 4;
+        let at = |bytes: usize, rate: u32| (bytes as u64 * 8 * 1_000_000).div_ceil(u64::from(rate));
+        let rate = self.bit_rate_bps();
+        match self {
+            Self::Off => 0,
+            Self::Ofdm { .. } => OFDM_OVERHEAD_US + at(bytes, rate),
+            Self::Qpsk { fchip, .. } => QPSK_OVERHEAD_US[usize::from(fchip).min(3)] + at(bytes, rate),
+            Self::Fsk { srate, preamble, .. } => at(usize::from(preamble), fsk_symbol_rate(srate)) + at(FSK_HEADER_BYTES + bytes, rate),
+        }
+    }
+}
+
+fn fsk_symbol_rate(srate: u8) -> u32 {
+    const KSYMBOLS: [u32; 6] = [50, 100, 150, 200, 300, 400];
+    KSYMBOLS.get(usize::from(srate)).copied().unwrap_or(50) * 1000
+}
+
+/// What the mesh radio runs: its settings where the mesh looks after them, else the modulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tuning {
+    /// Kept on these settings by the mesh.
+    Ofdm(RadioSettings),
+    /// Set by the caller; the mesh only times frames with it.
+    Other(Modulation),
+}
+
+impl Tuning {
+    /// The OFDM settings, if it runs OFDM.
+    pub fn settings(&self) -> Option<RadioSettings> {
+        match self {
+            Self::Ofdm(settings) => Some(*settings),
+            Self::Other(_) => None,
+        }
+    }
+
+    pub fn modulation(&self) -> Modulation {
+        match *self {
+            Self::Ofdm(settings) => Modulation::Ofdm { mcs: settings.ofdm_mcs, opt: settings.ofdm_opt },
+            Self::Other(modulation) => modulation,
+        }
+    }
+
+    /// Estimated time on air of a frame of `bytes`, in microseconds.
+    pub fn airtime_us(&self, bytes: usize) -> u64 {
+        self.modulation().airtime_us(bytes)
+    }
+
+    /// Whether a signal is too close to the weakest the radio receives for a path to rely on it:
+    /// fading alone takes this much at times.
+    pub fn is_weak(&self, rssi: i8) -> bool {
+        const FADING_DB: i8 = 10;
+        rssi < self.modulation().sensitivity_dbm() + FADING_DB
+    }
 }
 
 /// Listen before talk.
@@ -210,6 +329,8 @@ impl BandConfig {
                 }
                 if usize::from(mode) >= QPSK_RATE_MODE_COUNT {
                     problems.push(("modulation.rate_mode", format!("Use 0 to {}.", QPSK_RATE_MODE_COUNT - 1)));
+                } else if mode == QPSK_FASTEST_MODE && fchip != 3 {
+                    problems.push(("modulation.rate_mode", "Rate mode 4 needs 2000 kchip/s.".into()));
                 }
             }
             Modulation::Fsk { srate, midx, mord, bt, preamble, .. } => {
@@ -224,6 +345,9 @@ impl BandConfig {
                 }
                 if bt > 3 {
                     problems.push(("modulation.bt", "Use index 0 to 3.".into()));
+                }
+                if mord == 1 && bt != FSK4_BT {
+                    problems.push(("modulation.bt", "4-FSK needs BT 2.0.".into()));
                 }
                 if !(1..=1023).contains(&preamble) {
                     problems.push(("modulation.preamble", "Use 1 to 1023.".into()));
@@ -269,8 +393,9 @@ impl BandConfig {
                 out.push(("modulation", "fsk".to_owned()));
                 out.push(("fsk/srate", srate.to_string()));
                 out.push(("fsk/midx", midx.to_string()));
-                out.push(("fsk/mord", mord.to_string()));
-                out.push(("fsk/bt", bt.to_string()));
+                // The driver takes 4-FSK only with BT 2.0, so the pair is never left without it.
+                let (order, shape) = (("fsk/mord", mord.to_string()), ("fsk/bt", bt.to_string()));
+                out.extend(if mord == 1 { [shape, order] } else { [order, shape] });
                 out.push(("fsk/fec", bool_text(fec).to_owned()));
                 out.push(("fsk/dw", bool_text(dw).to_owned()));
                 out.push(("fsk/preamble", preamble.to_string()));
@@ -311,6 +436,11 @@ impl BandConfig {
             ofdm_opt: opt,
             tx_power: self.tx_power,
         })
+    }
+
+    /// This configuration as the mesh needs it.
+    pub fn tuning(&self) -> Tuning {
+        self.to_settings().map_or(Tuning::Other(self.modulation), Tuning::Ofdm)
     }
 
     /// The defaults of a band the driver has not been asked about (the emulator).
@@ -515,6 +645,33 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_signal_depends_on_the_mode() {
+        let ofdm = |mcs| Tuning::Other(Modulation::Ofdm { mcs, opt: 0 });
+        assert!(!ofdm(3).is_weak(-94) && ofdm(3).is_weak(-95));
+        assert!(!ofdm(6).is_weak(-82) && ofdm(6).is_weak(-83));
+        assert!(!Tuning::Other(Modulation::Qpsk { fchip: 0, mode: 0 }).is_weak(-113));
+        let fsk = |fec| Modulation::Fsk { srate: 1, midx: 3, mord: 0, bt: 0, fec, dw: true, preamble: 8 };
+        assert_eq!([fsk(false), fsk(true)].map(Modulation::sensitivity_dbm), [-103, -108]);
+    }
+
+    #[test]
+    fn every_modulation_has_a_time_on_air() {
+        let qpsk = |fchip, mode| Modulation::Qpsk { fchip, mode };
+        let fsk = |fec, preamble| Modulation::Fsk { srate: 1, midx: 3, mord: 0, bt: 0, fec, dw: true, preamble };
+        assert_eq!([qpsk(0, 0), qpsk(2, 1), qpsk(3, 4), fsk(false, 8), fsk(true, 8)].map(Modulation::bit_rate_bps), [6_250, 125_000, 1_000_000, 100_000, 50_000]);
+        // 100 bytes after 8 of preamble and 4 of header, at 100 kbit/s.
+        assert_eq!(fsk(false, 8).airtime_us(100), 8_960);
+        assert!(fsk(false, 200).airtime_us(100) > fsk(false, 8).airtime_us(100));
+        for modulation in [qpsk(0, 4), qpsk(9, 9), Modulation::Ofdm { mcs: 0, opt: 3 }] {
+            assert!(modulation.airtime_us(100) > 0, "{modulation:?}");
+        }
+        let config = BandConfig { modulation: qpsk(3, 3), ..BandConfig::default_for(true) };
+        assert_eq!((config.tuning(), config.tuning().settings()), (Tuning::Other(qpsk(3, 3)), None));
+        let ofdm = BandConfig::default_for(true);
+        assert_eq!((ofdm.tuning().settings(), ofdm.tuning().modulation()), (ofdm.to_settings(), ofdm.modulation));
+    }
+
+    #[test]
     fn tx_power_is_limited_by_modulation() {
         let power = |modulation, tx_power| BandConfig { modulation, tx_power, ..sample() }.validate(&SUB_GHZ_RANGES, &LIMITS).iter().any(|(field, _)| *field == "tx_power");
         let ofdm = Modulation::Ofdm { mcs: 3, opt: 0 };
@@ -623,6 +780,20 @@ mod tests {
         assert!(apply(&dir, &next).unwrap().is_empty());
         assert_eq!(read(&dir, true).unwrap(), next);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn combinations_the_driver_refuses_are_refused_first() {
+        let problems = |modulation| BandConfig { modulation, tx_power: 0, ..sample() }.validate(&[(0, u64::MAX)], &TxPowerLimits::for_machine(None));
+        let fsk = |mord, bt| Modulation::Fsk { srate: 3, midx: 3, mord, bt, fec: false, dw: true, preamble: 8 };
+        assert!(problems(Modulation::Qpsk { fchip: 3, mode: 4 }).is_empty());
+        assert_eq!(problems(Modulation::Qpsk { fchip: 2, mode: 4 })[0].0, "modulation.rate_mode");
+        assert!(problems(fsk(1, 3)).is_empty());
+        assert_eq!(problems(fsk(1, 0))[0].0, "modulation.bt");
+
+        let order = |modulation| BandConfig { modulation, ..sample() }.attributes().iter().map(|(name, _)| *name).filter(|name| ["fsk/mord", "fsk/bt"].contains(name)).collect::<Vec<_>>();
+        assert_eq!(order(fsk(1, 3)), ["fsk/bt", "fsk/mord"]);
+        assert_eq!(order(fsk(0, 0)), ["fsk/mord", "fsk/bt"]);
     }
 
     #[test]

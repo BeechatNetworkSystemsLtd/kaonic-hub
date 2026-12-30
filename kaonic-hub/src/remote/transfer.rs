@@ -620,7 +620,7 @@ pub async fn push(app: &App, node: &str, package: &Outgoing, cancelled: &(dyn Fn
             window.last_round = Some(now);
         }
         // Paced to the share: the chunk's airtime, stretched so the rest stays free.
-        let airtime = app.mesh.as_ref().and_then(|mesh| mesh.radio_settings()).map_or(length as u64 * NOMINAL_US_PER_BYTE, |settings| settings.airtime_us(length));
+        let airtime = app.mesh.as_ref().and_then(|mesh| mesh.tuning()).map_or(length as u64 * NOMINAL_US_PER_BYTE, |tuning| tuning.airtime_us(length));
         tokio::time::sleep(Duration::from_micros((airtime as f64 / AIRTIME_SHARE) as u64)).await;
     }
 }

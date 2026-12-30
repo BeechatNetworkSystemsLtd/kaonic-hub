@@ -7,8 +7,8 @@
 //! authentication is closed and its peer backed off. Unprovisioned nodes have no
 //! credentials and link nobody; provisioning has its own messages (`KPV1`).
 //!
-//! Links come back by themselves after the radio loses them. Reticulum closes a link that
-//! stops hearing its peer (timers in `node.rs`); the opener then opens a new one at once and
+//! Links come back by themselves after the radio loses them. We send the keepalives and close
+//! a link that stops hearing its peer; the opener then opens a new one at once and
 //! keeps trying while the peer is online, without the backoff used for failed logins. A peer
 //! that restarted (a new boot id) loses its old links at once, and if it is the opener, we
 //! open the link instead. Of two links to one peer, the one the lower hash opened stays.
@@ -24,16 +24,26 @@ use reticulum::hash::AddressHash;
 use tokio::sync::broadcast;
 
 use crate::announce::Announced;
-use crate::node::{Mesh, hex};
+use crate::liveness::{Load, Step};
+use crate::node::{Mesh, Peer, hex};
+use crate::radio_config::Tuning;
 use crate::traffic::LinkPurpose;
 
-/// How often the manager looks for peers to link and runs handshake timers.
+/// How often the manager looks for peers to link and runs handshake timers, give or take a
+/// quarter: in step, two ends that cannot hear each other would open at once again and again.
 const TICK: Duration = Duration::from_secs(1);
 /// After a failed authentication, the first wait before trying that peer again; doubled each time.
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// An unanswered link request is replaced by a fresh one (new keys) after this long.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same through relays, longer in slow radio modes: a relay may hold on to a wrong route
+/// for the old request.
+const RELAYED_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A link request and its proof on the air, with their error correction, roughly.
+const OPEN_BYTES: usize = 500;
+/// Round trips a link request may take: others use the channel too, and relays wait their turn.
+const OPEN_PATIENCE: u64 = 12;
 /// Relinking waits a random time up to this, so nodes relinking to one peer do not send at
 /// once.
 const RELINK_SPREAD: Duration = Duration::from_millis(1500);
@@ -62,6 +72,9 @@ const MAX_IN_HANDSHAKES: usize = 64;
 /// Failed peers remembered (the peer table's default size); past this the oldest is forgotten.
 const MAX_FAILURES: usize = 512;
 
+/// Reticulum's keepalive from the side that opened the link.
+const KEEP_ALIVE_REQUEST: u8 = 0xFF;
+
 /// This node's credentials and trust; None while unprovisioned.
 pub struct Auth {
     pub credentials: Credentials,
@@ -89,6 +102,19 @@ struct Entry {
     /// None until Reticulum activated the link (and we had credentials).
     handshake: Option<Handshake>,
     opened: Instant,
+    /// When we last sent a keepalive on it.
+    asked: Instant,
+    /// Silent for so long that its path was marked in doubt.
+    doubted: bool,
+    /// We opened it to a peer in direct range.
+    direct: bool,
+}
+
+impl Entry {
+    fn new(side: Side, peer: Option<String>) -> Self {
+        let now = Instant::now();
+        Self { side, peer, handshake: None, opened: now, asked: now, doubted: false, direct: false }
+    }
 }
 
 /// A link as `view` reads it: id, side, peer, handshake started, authenticated, opened, role.
@@ -144,6 +170,7 @@ pub struct Links {
     received: broadcast::Sender<Received>,
     changes: broadcast::Sender<String>,
     store_allowlist: AllowlistSink,
+    load: Mutex<Load>,
 }
 
 impl Links {
@@ -156,6 +183,7 @@ impl Links {
             received: broadcast::channel(4096).0,
             changes: broadcast::channel(256).0,
             store_allowlist,
+            load: Mutex::default(),
         });
         let (mut ins, mut outs) = {
             let transport = mesh.transport().lock().await;
@@ -164,7 +192,7 @@ impl Links {
         let mut heard = mesh.subscribe();
         let manager = links.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(TICK);
+            let mut next = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     event = ins.recv() => match event {
@@ -184,11 +212,17 @@ impl Links {
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
                     peer = heard.recv() => match peer {
-                        Ok(peer) => manager.on_heard(&peer.id).await,
+                        Ok(peer) => {
+                            manager.on_heard(&peer.id).await;
+                            manager.leave_weak_path(&peer).await;
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
-                    _ = tick.tick() => manager.on_tick().await,
+                    _ = tokio::time::sleep_until(next) => {
+                        manager.on_tick().await;
+                        next = tokio::time::Instant::now() + TICK.mul_f64(0.75 + rand::random::<f64>() / 2.0);
+                    }
                 }
             }
         });
@@ -283,20 +317,30 @@ impl Links {
 
     /// Sends a mux packet to `peer` over its authenticated link. False if there is none.
     pub async fn send(&self, peer: &str, packet: &[u8]) -> bool {
+        self.send_to(peer, packet, false).await
+    }
+
+    /// The same for a short packet that must not wait behind voice and bulk data.
+    pub async fn send_urgent(&self, peer: &str, packet: &[u8]) -> bool {
+        self.send_to(peer, packet, true).await
+    }
+
+    async fn send_to(&self, peer: &str, packet: &[u8], urgent: bool) -> bool {
         let target = {
             let state = self.state.lock().expect("links lock");
             state.up.get(peer).and_then(|(id, _)| state.links.get(id).map(|entry| (*id, entry.side)))
         };
         match target {
-            Some((id, side)) => self.send_on(id, side, packet).await,
+            Some((id, side)) => self.send_on(id, side, packet, urgent).await,
             None => false,
         }
     }
 
     /// Sends on exactly this link, also while stale: it has only missed keepalives.
-    async fn send_on(&self, id: LinkId, side: Side, payload: &[u8]) -> bool {
+    async fn send_on(&self, id: LinkId, side: Side, payload: &[u8], urgent: bool) -> bool {
         // Handshake messages only: the rest is most of the traffic and needs no name.
-        if let Some(step) = handshake_step(payload) {
+        let step = handshake_step(payload);
+        if let Some(step) = step {
             self.mesh.traffic().note_sent(&id, payload.len(), step);
         }
         let transport = self.mesh.transport().lock().await;
@@ -314,6 +358,9 @@ impl Links {
         };
         match packet {
             Ok(packet) => {
+                if urgent || step.is_some() {
+                    self.mesh.urgent().mark(&packet);
+                }
                 transport.send_packet(packet).await;
                 true
             }
@@ -389,7 +436,64 @@ impl Links {
             .collect()
     }
 
+    /// Asks the peer for a sign of life on a link we opened: only the opener's are answered.
+    async fn keep_alive(&self, id: LinkId) {
+        {
+            let mut state = self.state.lock().expect("links lock");
+            let Some(entry) = state.links.get_mut(&id).filter(|entry| matches!(entry.side, Side::Out(_))) else { return };
+            entry.asked = Instant::now();
+        }
+        let transport = self.mesh.transport().lock().await;
+        let Some(link) = transport.find_out_link(&id).await else { return };
+        let packet = link.lock().await.keep_alive_packet(KEEP_ALIVE_REQUEST);
+        transport.send_packet(packet).await;
+    }
+
+    /// Sends the keepalives that are due and closes the links that are dead, also those still
+    /// authenticating: a peer lost half-way must not hold up the next link to it.
+    async fn check_alive(&self) {
+        let timers = self.mesh.link_timers();
+        let counters = self.mesh.counters();
+        let busy = self.load.lock().expect("load lock").busy(Instant::now(), counters.rx_airtime_us + counters.tx_airtime_us);
+        let active: Vec<_> = {
+            let state = self.state.lock().expect("links lock");
+            state.links.iter().filter(|(_, entry)| entry.handshake.is_some()).map(|(id, entry)| (*id, entry.side, entry.asked, entry.doubted, entry.peer.clone())).collect()
+        };
+        for (id, side, asked, doubted, peer) in active {
+            let silent = {
+                let transport = self.mesh.transport().lock().await;
+                let link = match side {
+                    Side::Out(_) => transport.find_out_link(&id).await,
+                    Side::In => transport.find_in_link(&id).await,
+                };
+                match link {
+                    Some(link) => link.lock().await.elapsed(),
+                    None => continue,
+                }
+            };
+            let Step { keep_alive, doubt, dead } = timers.step(matches!(side, Side::Out(_)), silent, asked.elapsed(), busy);
+            if dead {
+                log::info!("links {}: {} silent for {} s{}, closing its link", &self.mesh.identity_hash()[..8], peer.as_deref().unwrap_or("a peer not known yet"), silent.as_secs(), if busy { " on a busy channel" } else { "" });
+                // Its closed event does the rest, as when the peer closes it.
+                let _ = self.mesh.transport().lock().await.link_close(id).await;
+                continue;
+            }
+            if doubt != doubted {
+                if let Some(entry) = self.state.lock().expect("links lock").links.get_mut(&id) {
+                    entry.doubted = doubt;
+                }
+                if let (true, Side::Out(destination)) = (doubt, side) {
+                    self.mesh.transport().lock().await.mark_path_unresponsive(&destination).await;
+                }
+            }
+            if keep_alive {
+                self.keep_alive(id).await;
+            }
+        }
+    }
+
     async fn on_tick(&self) {
+        self.check_alive().await;
         // Links of a peer's previous start are gone: close them now, not when they time out.
         let restarted: Vec<(LinkId, String)> = {
             let state = self.state.lock().expect("links lock");
@@ -421,13 +525,16 @@ impl Links {
         let now = Instant::now();
         let mut actions: Vec<(LinkId, Side, Vec<Event>)> = Vec::new();
         let mut stuck = Vec::new();
-        let online: HashSet<String> = self.mesh.peers().into_iter().filter(|peer| self.mesh.is_online(peer)).map(|peer| peer.id).collect();
+        let online: HashMap<String, u8> = self.mesh.peers().into_iter().filter(|peer| self.mesh.is_online(peer)).map(|peer| (peer.id, peer.hops)).collect();
         {
             let mut state = self.state.lock().expect("links lock");
             let State { auth, links, .. } = &mut *state;
             for (id, entry) in links.iter_mut() {
-                let offline = entry.peer.as_ref().is_some_and(|peer| !online.contains(peer));
-                let timeout = if offline { OFFLINE_OPEN_TIMEOUT } else { OPEN_TIMEOUT };
+                let timeout = match entry.peer.as_ref().map(|peer| online.get(peer)) {
+                    Some(None) => OFFLINE_OPEN_TIMEOUT,
+                    Some(Some(hops)) if *hops > 0 => relayed_open_timeout(self.mesh.tuning(), *hops),
+                    _ => OPEN_TIMEOUT,
+                };
                 match (entry.handshake.as_mut(), auth.as_ref()) {
                     (Some(handshake), Some(auth)) => actions.push((*id, entry.side, handshake.tick(&auth.trust, now))),
                     (None, _) if now.duration_since(entry.opened) > timeout => stuck.push(*id),
@@ -487,8 +594,26 @@ impl Links {
         *entry = (*entry).max(at);
     }
 
+    /// Moves a direct link over a weak signal to the relay its peer is now heard through, if that
+    /// one is heard well. Reticulum has one link each way, so the opener closes and reopens it.
+    async fn leave_weak_path(&self, peer: &Peer) {
+        if peer.hops == 0 || !self.mesh.hears_weakly(&peer.id) || !peer.via.as_deref().is_some_and(|relay| self.mesh.hears_well(relay)) {
+            return;
+        }
+        let weak = {
+            let state = self.state.lock().expect("links lock");
+            state.up.get(&peer.id).map(|(id, _)| *id).filter(|id| state.links.get(id).is_some_and(|entry| entry.direct))
+        };
+        if let Some(id) = weak {
+            log::info!("links {}: {} is heard weakly, linking it through a relay", &self.mesh.identity_hash()[..8], peer.id);
+            self.close(id, "a relay is heard better").await;
+            self.open(peer.id.clone()).await;
+        }
+    }
+
     async fn open(&self, peer: String) {
         let Some(desc) = self.mesh.destination_of(&peer) else { return };
+        let direct = self.mesh.peers().iter().any(|known| known.id == peer && known.hops == 0);
         let link = self.mesh.transport().lock().await.link(desc).await;
         let (id, active) = {
             let link = link.lock().await;
@@ -498,7 +623,7 @@ impl Links {
         self.mesh.traffic().tag_link(&id, LinkPurpose::Handshake, Some(&peer));
         {
             let mut state = self.state.lock().expect("links lock");
-            state.links.entry(id).or_insert(Entry { side: Side::Out(desc.address_hash), peer: Some(peer), handshake: None, opened: Instant::now() });
+            state.links.entry(id).or_insert(Entry { direct, ..Entry::new(Side::Out(desc.address_hash), Some(peer)) });
         }
         if active {
             self.begin(id).await;
@@ -532,39 +657,63 @@ impl Links {
         let id = event.id;
         match event.event {
             LinkEvent::Activated => {
-                if !out {
-                    let (has_auth, excess) = {
-                        let mut state = self.state.lock().expect("links lock");
-                        let has_auth = state.auth.is_some();
-                        if has_auth {
-                            state.links.entry(id).or_insert(Entry { side: Side::In, peer: None, handshake: None, opened: Instant::now() });
-                            self.mesh.traffic().tag_link(&id, LinkPurpose::Handshake, None);
-                        }
-                        (has_auth, excess_in_handshakes(&state.links))
-                    };
-                    for old in excess {
-                        log::debug!("links {}: too many links authenticating, closing {}", &self.mesh.identity_hash()[..8], hex(&old));
-                        self.close(old, "too many links authenticating").await;
-                    }
-                    if !has_auth || !self.state.lock().expect("links lock").links.contains_key(&id) {
-                        return;
-                    }
+                if out || self.accept(id).await {
+                    self.begin(id).await;
                 }
-                self.begin(id).await;
             }
-            LinkEvent::Data(payload) => self.on_data(id, payload.as_slice()).await,
+            LinkEvent::Data(payload) => {
+                if !out && kaonic_handshake::is_handshake(payload.as_slice()) {
+                    self.accept_missed(id).await;
+                }
+                self.on_data(id, payload.as_slice()).await
+            }
             LinkEvent::Closed => self.on_closed(id).await,
             LinkEvent::Proof(_) | LinkEvent::RemoteIdentified(_) => {}
         }
     }
 
+    /// Takes a link a peer opened, if we have credentials and it is not one too many.
+    async fn accept(&self, id: LinkId) -> bool {
+        let excess = {
+            let mut state = self.state.lock().expect("links lock");
+            if state.auth.is_none() {
+                return false;
+            }
+            state.links.entry(id).or_insert(Entry::new(Side::In, None));
+            self.mesh.traffic().tag_link(&id, LinkPurpose::Handshake, None);
+            excess_in_handshakes(&state.links)
+        };
+        for old in excess {
+            log::debug!("links {}: too many links authenticating, closing {}", &self.mesh.identity_hash()[..8], hex(&old));
+            self.close(old, "too many links authenticating").await;
+        }
+        self.state.lock().expect("links lock").links.contains_key(&id)
+    }
+
+    /// The node is on the air before it handles links, so a peer's link may have come up
+    /// unseen. Its first AUTH we do see takes it; otherwise the peer waits for its handshake to
+    /// time out. A message left over from a link closed since does not.
+    async fn accept_missed(&self, id: LinkId) {
+        if self.state.lock().expect("links lock").links.contains_key(&id) {
+            return;
+        }
+        let link = self.mesh.transport().lock().await.find_in_link(&id).await;
+        let Some(link) = link else { return };
+        if link.lock().await.status() == LinkStatus::Closed {
+            return;
+        }
+        if self.accept(id).await {
+            log::debug!("links {}: took link {}, which came up unseen", &self.mesh.identity_hash()[..8], hex(&id));
+            self.begin(id).await;
+        }
+    }
+
     /// Reticulum closed the link.
     async fn on_closed(&self, id: LinkId) {
-        let (peer, was_up, side) = {
+        self.mesh.forget_link_signal(&id);
+        let (peer, was_up) = {
             let mut state = self.state.lock().expect("links lock");
-            let entry = state.links.remove(&id);
-            let side = entry.as_ref().map(|entry| entry.side);
-            let peer = entry.and_then(|entry| entry.peer);
+            let peer = state.links.remove(&id).and_then(|entry| entry.peer);
             let mut was_up = false;
             if let Some(peer) = &peer
                 && state.up.get(peer).is_some_and(|(up, _)| *up == id)
@@ -572,22 +721,23 @@ impl Links {
                 state.up.remove(peer);
                 was_up = true;
             }
-            (peer, was_up, side)
+            (peer, was_up)
         };
         if let Some(peer) = peer {
             log::info!("links {}: link to {peer} closed", &self.mesh.identity_hash()[..8]);
             if was_up {
-                self.lost(&peer, side == Some(Side::In)).await;
+                self.lost(&peer).await;
             }
             let _ = self.changes.send(peer);
         }
     }
 
     /// The authenticated link to `peer` is gone: its path is in doubt and a new link is opened
-    /// soon. If the peer opened it through relays (`answered`), we announce so a relay can carry
-    /// the next one.
-    async fn lost(&self, peer: &str, answered: bool) {
-        if answered && self.mesh.peers().iter().any(|known| known.id == peer && known.hops > 0) {
+    /// soon. Both ends announce, so a node that still hears them learns the way to each and can
+    /// carry the next link, also when the lost one was direct. An end that hears nobody saves
+    /// its announce: it announces anyway once it hears the air again.
+    async fn lost(&self, peer: &str) {
+        if !self.mesh.is_cut_off() {
             self.mesh.announce_soon();
         }
         self.spread(peer);
@@ -624,6 +774,7 @@ impl Links {
     }
 
     async fn on_data(&self, id: LinkId, data: &[u8]) {
+        self.mesh.link_signal_proven(&id);
         if let Some(step) = handshake_step(data) {
             self.mesh.traffic().note_received(&id, data.len(), step);
         }
@@ -674,7 +825,7 @@ impl Links {
         for event in events {
             match event {
                 Event::Send(bytes) => {
-                    self.send_on(id, side, &bytes).await;
+                    self.send_on(id, side, &bytes, true).await;
                 }
                 Event::AllowlistUpdated => {
                     let bytes = {
@@ -715,6 +866,7 @@ impl Links {
                         (true, old) => {
                             log::info!("links {}: {peer} authenticated ({})", &self.mesh.identity_hash()[..8], hex(&id));
                             self.mesh.traffic().tag_link(&id, LinkPurpose::Secure, Some(&peer));
+                            self.mesh.link_signal(id, &peer);
                             if let Some(old) = old {
                                 self.close(old, "replaced by a newer link").await;
                             }
@@ -795,6 +947,7 @@ impl Links {
     }
 
     async fn close(&self, id: LinkId, why: &str) {
+        self.mesh.forget_link_signal(&id);
         let peer = {
             let mut state = self.state.lock().expect("links lock");
             let peer = state.links.remove(&id).and_then(|entry| entry.peer);
@@ -846,6 +999,12 @@ fn record_failure(failures: &mut HashMap<String, Failure>, peer: String, why: &s
     failure.at = now;
 }
 
+/// How long a link request through `relays` relays may stay unanswered.
+fn relayed_open_timeout(tuning: Option<Tuning>, relays: u8) -> Duration {
+    let round_trip = tuning.map_or(0, |tuning| tuning.airtime_us(OPEN_BYTES)) * (u64::from(relays) + 1);
+    Duration::from_micros(round_trip * OPEN_PATIENCE).clamp(RELAYED_OPEN_TIMEOUT, OPEN_TIMEOUT)
+}
+
 fn authenticated(entry: &Entry) -> bool {
     entry.handshake.as_ref().is_some_and(Handshake::is_established)
 }
@@ -874,7 +1033,7 @@ mod tests {
     }
 
     fn entry(side: Side, opened: Instant) -> Entry {
-        Entry { side, peer: None, handshake: None, opened }
+        Entry { opened, ..Entry::new(side, None) }
     }
 
     #[test]
@@ -890,6 +1049,18 @@ mod tests {
         record_failure(&mut failures, format!("peer{}", MAX_FAILURES * 3 - 1), "again", now, false);
         assert_eq!(failures.len(), MAX_FAILURES);
         assert_eq!(failures[&format!("peer{}", MAX_FAILURES * 3 - 1)].count, 2);
+    }
+
+    #[test]
+    fn slow_radio_modes_give_a_relayed_request_more_time() {
+        use crate::radio_config::Modulation;
+        let other = |modulation| Some(Tuning::Other(modulation));
+        assert_eq!(relayed_open_timeout(None, 1), RELAYED_OPEN_TIMEOUT);
+        assert_eq!(relayed_open_timeout(other(Modulation::Ofdm { mcs: 3, opt: 0 }), 3), RELAYED_OPEN_TIMEOUT);
+        let slow = other(Modulation::Qpsk { fchip: 0, mode: 0 });
+        assert!(relayed_open_timeout(slow, 1) > RELAYED_OPEN_TIMEOUT);
+        assert!(relayed_open_timeout(slow, 2) > relayed_open_timeout(slow, 1));
+        assert_eq!(relayed_open_timeout(slow, 200), OPEN_TIMEOUT);
     }
 
     #[test]

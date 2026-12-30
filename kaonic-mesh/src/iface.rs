@@ -11,8 +11,11 @@
 //! (announces, link setup, keepalives), then bulk link data; Reticulum hands over
 //! a packet without waiting for the radio, and bulk is dropped, oldest first,
 //! rather than holding up voice or control when the channel is full.
+//! The classes also count between nodes: while anyone of our network talks, every node nearly
+//! stops its bulk, and after a neighbour's frame bulk waits longer than control.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +24,7 @@ use kaonic_net::error::NetworkError;
 use kaonic_net::network::Network;
 use rand::rngs::OsRng;
 use reticulum::buffer::{InputBuffer, OutputBuffer};
+use reticulum::destination::DestinationAnnounce;
 use reticulum::hash::AddressHash;
 use reticulum::iface::{Interface, InterfaceContext, RxMessage, TxMessage};
 use reticulum::packet::{DestinationType, Packet, PacketContext, PacketType};
@@ -28,7 +32,8 @@ use reticulum::serde::Serialize;
 
 use crate::log_limit::LogLimit;
 use crate::radio::{FRAME_SIZE, RadioSocket};
-use crate::settings::RadioSettings;
+use crate::radio_config::Tuning;
+use crate::signal::{Signals, WEAK_WAIT, WEAK_WAITING_MAX};
 use crate::traffic::{Direction, FrameKind, FrameRecord, PacketInfo, Tapped, Traffic};
 
 /// The largest Reticulum packet: two header bytes, a transport and a destination hash, a
@@ -43,6 +48,30 @@ const TX_LIMITS: [usize; 3] = [16, 64, 24];
 /// Bulk that waited longer than this is stale: dropped, so queues do not turn into delay
 /// (TCP and the VPN's repair react to a loss far sooner than to a growing round trip).
 const BULK_SOJOURN: std::time::Duration = std::time::Duration::from_millis(150);
+/// Someone is talking until this long after the last voice packet, sent or heard: a few packets
+/// may be lost before bulk takes the channel back.
+const VOICE_HOLD: Duration = Duration::from_millis(400);
+/// While someone talks, one bulk packet goes out this often, so links and TCP connections
+/// survive a long talk.
+const BULK_DURING_VOICE: Duration = Duration::from_millis(500);
+/// How much longer than control bulk waits after a neighbour's frame, plus a random part. Two
+/// nodes that waited for the same frame notice each other only once a frame has arrived in full,
+/// so their starts must be spread well apart.
+const BULK_WAIT: Duration = Duration::from_millis(2);
+const BULK_JITTER: Duration = Duration::from_millis(10);
+/// Another link's bulk counts as still going on for this long after its last packet.
+const SHARED_FOR: Duration = Duration::from_secs(3);
+/// Bulk of others that fills less of the channel than this is left out: status messages. Shares
+/// are of the packets themselves; error correction about doubles their time on air.
+const FLOW_SHARE: f64 = 0.03;
+/// Others count as one full sender for each such part of the channel heard from them. Far below
+/// a fair share: on an overloaded channel most of what they send collides and is never heard.
+const SENDER_SHARE: f64 = 0.06;
+/// While others send bulk too, a node waits this many times its packet's time on air per full
+/// sender: together they leave room for keepalives, announces and voice.
+const SHARE_WAIT: f64 = 1.3;
+/// Links whose bulk is remembered; more than a shared channel could carry.
+const BULK_LINKS_MAX: usize = 32;
 /// A radio fault repeats for every packet: it is logged at most this often.
 const FAULT_LOG_EVERY: Duration = Duration::from_secs(10);
 
@@ -233,7 +262,7 @@ mod fec {
     }
 
     /// `KAONIC_LISTEN_DYNAMIC` (on; 0 turns it off): the listen window period adapts to demand. A window a neighbour
-    /// used halves the period (down to `KAONIC_LISTEN_MIN_MS`, default 60); an unused one grows it
+    /// used halves the period (down to `KAONIC_LISTEN_MIN_MS`, default 250); an unused one grows it
     /// by half (up to `KAONIC_LISTEN_MAX_MS`, default 1000). A neighbour heard mid-burst sets the
     /// minimum at once. A window stays open while neighbours keep talking, up to 4× its length.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -241,7 +270,7 @@ mod fec {
         static DYNAMIC: std::sync::OnceLock<Option<(std::time::Duration, std::time::Duration)>> = std::sync::OnceLock::new();
         *DYNAMIC.get_or_init(|| {
             flag_or("KAONIC_LISTEN_DYNAMIC", true).then(|| {
-                let min = env_ms("KAONIC_LISTEN_MIN_MS").unwrap_or(std::time::Duration::from_millis(60)).max(LISTEN_PERIOD_MIN);
+                let min = env_ms("KAONIC_LISTEN_MIN_MS").unwrap_or(std::time::Duration::from_millis(250)).max(LISTEN_PERIOD_MIN);
 
                 (min, env_ms("KAONIC_LISTEN_MAX_MS").unwrap_or(std::time::Duration::from_secs(1)).max(min))
             })
@@ -344,6 +373,16 @@ mod fec {
         pub frame: Vec<u8>,
         pub airtime_us: u64,
         pub answers: bool,
+        pub bulk: bool,
+    }
+
+    /// How long a frame waits after the last one heard: the answer guard and a random part,
+    /// both longer for bulk.
+    pub fn quiet_wait(bulk: bool) -> std::time::Duration {
+        let (guard, jitter) = answer_guard();
+        let (guard, jitter) = if bulk { (guard + super::BULK_WAIT, jitter + super::BULK_JITTER) } else { (guard, jitter) };
+
+        guard + std::time::Duration::from_micros(rand::random::<u64>() % (jitter.as_micros() as u64 + 1))
     }
 
     /// Starts the TX thread on its own send-only packet socket; frames go through a one-slot channel.
@@ -404,7 +443,6 @@ mod fec {
                 log::warn!("radio-tx: no SCHED_FIFO: {}", std::io::Error::last_os_error());
             }
             let guard = frame_guard();
-            let (answer_guard, answer_jitter) = answer_guard();
             let mut quiet_until = Instant::now();
             let mut burst_start: Option<Instant> = None;
             let mut timing = TxTiming::default();
@@ -456,10 +494,10 @@ mod fec {
                 let answer_start = Instant::now();
                 if job.answers && !heard.granted() {
                     let give_up = answer_start + answer_max_wait();
-                    let jitter = Duration::from_micros(rand::random::<u64>() % (answer_jitter.as_micros() as u64 + 1));
+                    let wait = quiet_wait(job.bulk);
                     loop {
                         drain(&mut heard);
-                        let clear = heard.at + answer_guard + jitter;
+                        let clear = heard.at + wait;
                         let now = Instant::now();
                         if now >= clear || now >= give_up || heard.granted() {
                             break;
@@ -648,9 +686,8 @@ mod fec {
 }
 
 /// What the radio heard from each direct neighbour, by destination hash.
-/// The signal of the last first-hand announce from each destination, until the transport has
-/// checked the announce's signature and the mesh takes it (`node.rs`). Anyone can transmit
-/// announce-shaped frames, so it holds at most `NEIGHBOURS_MAX` entries, the newest.
+/// Taken from announces with a valid signature and held until the mesh lists the peer. Anyone
+/// can make up destinations, so it holds at most `NEIGHBOURS_MAX` entries, the newest.
 pub type Neighbours = Arc<Mutex<HashMap<AddressHash, (i8, std::time::Instant)>>>;
 pub const NEIGHBOURS_MAX: usize = 64;
 
@@ -687,16 +724,102 @@ fn class_of(packet: &Packet) -> usize {
     }
 }
 
+/// Link packets that go out as control, not bulk: marked by who sends them, as the queue sees
+/// only encrypted data.
+#[derive(Default)]
+pub struct Urgent(Mutex<VecDeque<u64>>);
+
+impl Urgent {
+    fn id(packet: &Packet) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        packet.data.as_slice().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Marks a packet about to be sent.
+    pub fn mark(&self, packet: &Packet) {
+        let mut marked = self.0.lock().expect("urgent lock");
+        if marked.len() >= TX_LIMITS[1] {
+            marked.pop_front();
+        }
+        marked.push_back(Self::id(packet));
+    }
+
+    fn take(&self, packet: &Packet) -> bool {
+        let mut marked = self.0.lock().expect("urgent lock");
+        if marked.is_empty() {
+            return false;
+        }
+        let id = Self::id(packet);
+        let found = marked.iter().position(|known| *known == id);
+        found.and_then(|index| marked.remove(index)).is_some()
+    }
+}
+
+/// When someone of our network last talked, here or heard.
+#[derive(Default)]
+pub struct Voice(Mutex<Option<std::time::Instant>>);
+
+impl Voice {
+    pub fn note(&self, now: std::time::Instant) {
+        *self.0.lock().expect("voice lock") = Some(now);
+    }
+
+    fn last(&self) -> Option<std::time::Instant> {
+        *self.0.lock().expect("voice lock")
+    }
+}
+
 /// Packets waiting for the radio, by class.
 #[derive(Default)]
 struct TxQueue {
     classes: [VecDeque<(std::time::Instant, TxMessage)>; 3],
+    voice: Arc<Voice>,
+    urgent: Arc<Urgent>,
+    /// When bulk last went out, and its time on air.
+    bulk_sent: Option<std::time::Instant>,
+    bulk_airtime: Duration,
+    /// When the next bulk may go out, on a channel shared with others' bulk.
+    bulk_next: Option<std::time::Instant>,
+    /// Links whose bulk was heard or sent lately.
+    bulk_links: HashMap<AddressHash, BulkLink>,
+}
+
+/// What this node knows of one link's bulk.
+#[derive(Default)]
+struct BulkLink {
+    /// When a packet was last heard, and the time on air heard until then, older time counting less.
+    heard: Option<std::time::Instant>,
+    airtime: Duration,
+    /// When we last sent on it, as an end or as a relay.
+    sent: Option<std::time::Instant>,
+}
+
+impl BulkLink {
+    fn hear(&mut self, airtime: Duration, now: std::time::Instant) {
+        self.airtime = self.airtime_left(now) + airtime;
+        self.heard = Some(now);
+    }
+
+    fn airtime_left(&self, now: std::time::Instant) -> Duration {
+        let Some(heard) = self.heard.filter(|heard| recent(Some(*heard), now)) else { return Duration::ZERO };
+        self.airtime.mul_f64((-now.duration_since(heard).as_secs_f64() / SHARED_FOR.as_secs_f64()).exp())
+    }
+
+    /// The bulk heard, in full senders, at most `most`.
+    fn senders(&self, most: f64, now: std::time::Instant) -> f64 {
+        let share = self.airtime_left(now).as_secs_f64() / SHARED_FOR.as_secs_f64();
+        if share < FLOW_SHARE { 0.0 } else { (share / SENDER_SHARE).min(most) }
+    }
 }
 
 impl TxQueue {
     /// Queues a packet; returns whether one had to be dropped to make room.
     fn push(&mut self, message: TxMessage) -> bool {
-        let class = class_of(&message.packet);
+        let class = match class_of(&message.packet) {
+            2 if self.urgent.take(&message.packet) => 1,
+            class => class,
+        };
         let queue = &mut self.classes[class];
         let dropped = queue.len() >= TX_LIMITS[class];
         if dropped {
@@ -706,15 +829,79 @@ impl TxQueue {
         dropped
     }
 
-    /// The next packet to send, and how many stale bulk packets were dropped to get to it.
-    fn pop(&mut self, now: std::time::Instant) -> (Option<TxMessage>, u64) {
+    /// How long bulk may wait: longer while it is held back or packets take long on the air, or
+    /// all of it would be stale by its turn.
+    fn sojourn(&self, now: std::time::Instant) -> Duration {
+        let talking = self.voice.last().is_some_and(|voice| now < voice + VOICE_HOLD);
+        let turn = if talking { BULK_DURING_VOICE } else { Duration::ZERO };
+        let shared = self.bulk_next.zip(self.bulk_sent).map_or(Duration::ZERO, |(next, sent)| next.saturating_duration_since(sent));
+        BULK_SOJOURN.max(self.bulk_airtime * 3).max(turn.max(shared).mul_f64(1.3))
+    }
+
+    /// The next packet to send, its class, and how many stale bulk packets were dropped to get to it.
+    fn pop(&mut self, now: std::time::Instant) -> (Option<(usize, TxMessage)>, u64) {
         let mut stale = 0;
-        while self.classes[2].front().is_some_and(|(queued, _)| now.duration_since(*queued) > BULK_SOJOURN) {
+        let sojourn = self.sojourn(now);
+        while self.classes[2].front().is_some_and(|(queued, _)| now.saturating_duration_since(*queued) > sojourn) {
             self.classes[2].pop_front();
             stale += 1;
         }
-        (self.classes.iter_mut().find_map(VecDeque::pop_front).map(|(_, message)| message), stale)
+        let open = if self.bulk_held(now).is_some() { 2 } else { 3 };
+        let next = self.classes[..open].iter_mut().enumerate().find_map(|(class, queue)| queue.pop_front().map(|(_, message)| (class, message)));
+        if let Some((2, _)) = next {
+            self.bulk_sent = Some(now);
+        }
+        (next, stale)
     }
+
+    /// How long waiting bulk is still held back, for someone's voice or others' bulk.
+    fn bulk_held(&self, now: std::time::Instant) -> Option<Duration> {
+        let voice = self.voice.last().map_or(now, |voice| {
+            let turn = self.bulk_sent.map_or(now, |sent| sent + BULK_DURING_VOICE);
+            turn.min(voice + VOICE_HOLD)
+        });
+        let left = self.bulk_next.map_or(voice, |next| voice.max(next)).saturating_duration_since(now);
+
+        (!self.classes[2].is_empty() && !left.is_zero()).then_some(left)
+    }
+
+    /// Notes bulk a neighbour sent.
+    fn heard(&mut self, packet: &Packet, airtime: Duration, now: std::time::Instant) {
+        if class_of(packet) == 2 {
+            self.bulk_link(packet.destination, now).hear(airtime, now);
+        }
+    }
+
+    /// A bulk packet for `link` with this time on air goes out now: sets when the next may.
+    fn sent_bulk(&mut self, link: AddressHash, airtime: Duration, now: std::time::Instant) {
+        self.bulk_link(link, now).sent = Some(now);
+        self.bulk_airtime = airtime;
+        let wait = airtime.mul_f64(self.other_senders(link, now) * SHARE_WAIT);
+        // Spread, so nodes that share the channel do not settle into sending together.
+        let spread = wait.mul_f64(0.5 + rand::random::<f64>());
+        self.bulk_next = (!wait.is_zero()).then(|| now + airtime + spread);
+    }
+
+    fn bulk_link(&mut self, link: AddressHash, now: std::time::Instant) -> &mut BulkLink {
+        self.bulk_links.retain(|id, known| *id == link || recent(known.heard, now) || recent(known.sent, now));
+        if self.bulk_links.len() >= BULK_LINKS_MAX && !self.bulk_links.contains_key(&link) {
+            self.bulk_links.clear();
+        }
+        self.bulk_links.entry(link).or_default()
+    }
+
+    /// How much others send beside `link`, in full senders: at most two on a link we only hear, one
+    /// on a link we send on too. The far end of `link` counts no more than the others do: alone, a
+    /// flow keeps its full speed, also over relays.
+    fn other_senders(&self, link: AddressHash, now: std::time::Instant) -> f64 {
+        let others: f64 = self.bulk_links.iter().filter(|(id, _)| **id != link).map(|(_, known)| known.senders(if recent(known.sent, now) { 1.0 } else { 2.0 }, now)).sum();
+        others + self.bulk_links.get(&link).map_or(0.0, |own| own.senders(others.min(1.0), now))
+    }
+}
+
+/// Whether `at` is recent enough for a link's bulk to count as still going on.
+fn recent(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|at| now.duration_since(at) < SHARED_FOR)
 }
 
 /// A received frame on its way to the decode thread.
@@ -724,33 +911,49 @@ struct Heard {
     now: u128,
 }
 
+/// Time on air of a frame in the mode the radio is in now, in microseconds.
+fn airtime_now(tuning: &Mutex<Option<Tuning>>, bytes: usize) -> u64 {
+    tuning.lock().expect("tuning lock").as_ref().map_or(0, |tuning| tuning.airtime_us(bytes))
+}
+
 pub struct RadioInterface {
     socket: Arc<RadioSocket>,
     neighbours: Neighbours,
+    signals: Arc<Signals>,
     counters: Arc<Mutex<Counters>>,
     traffic: Arc<Traffic>,
-    /// For estimating time on air; None when unknown.
-    settings: Option<RadioSettings>,
+    /// For estimating time on air, as they are now; None when unknown.
+    tuning: Arc<Mutex<Option<Tuning>>>,
+    voice: Arc<Voice>,
+    urgent: Arc<Urgent>,
 }
 
 impl RadioInterface {
-    pub fn new(socket: RadioSocket, neighbours: Neighbours, counters: Arc<Mutex<Counters>>, traffic: Arc<Traffic>, settings: Option<RadioSettings>) -> Self {
-        Self { socket: Arc::new(socket), neighbours, counters, traffic, settings }
+    pub fn new(socket: RadioSocket, neighbours: Neighbours, signals: Arc<Signals>, counters: Arc<Mutex<Counters>>, traffic: Arc<Traffic>, tuning: Arc<Mutex<Option<Tuning>>>, voice: Arc<Voice>, urgent: Arc<Urgent>) -> Self {
+        Self { socket: Arc::new(socket), neighbours, signals, counters, traffic, tuning, voice, urgent }
     }
 
     /// The interface's worker, for `InterfaceManager::spawn`.
     pub async fn spawn(context: InterfaceContext<Self>) {
-        let (socket, neighbours, counters, traffic, settings) = {
+        let (socket, neighbours, signals, counters, traffic, tuning, voice, urgent) = {
             let inner = context.inner.lock().expect("interface lock");
-            (inner.socket.clone(), inner.neighbours.clone(), inner.counters.clone(), inner.traffic.clone(), inner.settings)
+            (inner.socket.clone(), inner.neighbours.clone(), inner.signals.clone(), inner.counters.clone(), inner.traffic.clone(), inner.tuning.clone(), inner.voice.clone(), inner.urgent.clone())
         };
-        let airtime = move |bytes: usize| settings.as_ref().map_or(0, |settings| settings.airtime_us(bytes));
+        let weak = {
+            let (tuning, signals) = (tuning.clone(), signals.clone());
+            move |packet: &Packet, rssi| {
+                let typical = signals.note_announce(packet, rssi, std::time::Instant::now());
+                tuning.lock().expect("tuning lock").as_ref().is_some_and(|tuning| tuning.is_weak(typical))
+            }
+        };
+        let airtime = move |bytes: usize| airtime_now(&tuning, bytes);
         let address = context.channel.address;
         let (rx_channel, mut tx_channel) = context.channel.split();
         let cancel = context.cancel;
 
         // When the radio last finished hearing a frame, for the answer guard.
         let last_heard = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let queue = Arc::new(Mutex::new(TxQueue { voice, urgent, ..TxQueue::default() }));
         // Frames go to a decode thread; what it decodes goes straight to the transport.
         let (heard_tx, heard_rx) = std::sync::mpsc::sync_channel::<Heard>(DECODE_QUEUE);
         {
@@ -758,9 +961,12 @@ impl RadioInterface {
             let traffic = traffic.clone();
             let neighbours = neighbours.clone();
             let rx_channel = rx_channel.clone();
+            let queue = queue.clone();
+            let heard_airtime = airtime.clone();
             let name = format!("radio-rx-{}", socket.iface());
+            let runtime = tokio::runtime::Handle::current();
             let spawned = std::thread::Builder::new().name(name).spawn(move || {
-                decode(heard_rx, address, rx_channel, counters, traffic, neighbours, airtime);
+                decode(heard_rx, address, rx_channel, counters, traffic, neighbours, queue, heard_airtime, signals, weak, runtime);
             });
             if let Err(error) = spawned {
                 log::error!("radio {}: cannot start the decode thread: {error}", socket.iface());
@@ -801,7 +1007,6 @@ impl RadioInterface {
 
         // Reticulum's channel holds one packet: always take it at once, so the transport never
         // waits for the radio; the queue orders and bounds what waits.
-        let queue: Arc<Mutex<TxQueue>> = Arc::default();
         let ready = Arc::new(tokio::sync::Notify::new());
         let pull = {
             let queue = queue.clone();
@@ -840,13 +1045,19 @@ impl RadioInterface {
                 None
             };
             loop {
-                let (next, stale) = queue.lock().expect("tx queue lock").pop(std::time::Instant::now());
+                // One time for both: a hold that ended in between would leave bulk waiting unnoticed.
+                let (next, stale, held) = {
+                    let (mut queue, now) = (queue.lock().expect("tx queue lock"), std::time::Instant::now());
+                    let (next, stale) = queue.pop(now);
+                    (next, stale, queue.bulk_held(now))
+                };
                 if stale > 0 {
                     counters.lock().expect("counters lock").tx_queue_drops += stale;
                 }
-                let Some(message) = next else {
+                let Some((class, message)) = next else {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(held.unwrap_or_default()), if held.is_some() => continue,
                         _ = ready.notified() => continue,
                     }
                 };
@@ -872,8 +1083,12 @@ impl RadioInterface {
                 let count = encoded.len();
                 let mut sent = 0;
                 // Voice answers nobody and must not fall behind the talker it relays.
-                let answers = class_of(&message.packet) != 0;
-                let answers = answers && !(class_of(&message.packet) == 2 && fec::bulk_skips_answer_guard());
+                let bulk = class == 2;
+                if bulk {
+                    let on_air = Duration::from_micros(encoded.iter().map(|frame| airtime(frame.as_slice().len())).sum());
+                    queue.lock().expect("tx queue lock").sent_bulk(message.packet.destination, on_air, std::time::Instant::now());
+                }
+                let answers = class != 0 && !(bulk && fec::bulk_skips_answer_guard());
                 let prep = prep_start.elapsed();
                 let handed = match &tx_thread {
                     Some(thread) => {
@@ -882,7 +1097,7 @@ impl RadioInterface {
                         for (index, frame) in encoded.iter().enumerate() {
                             let airtime_us = airtime(frame.as_slice().len());
 
-                            if thread.send(fec::TxJob { frame: frame.as_slice().to_vec(), airtime_us, answers }).await.is_err() {
+                            if thread.send(fec::TxJob { frame: frame.as_slice().to_vec(), airtime_us, answers, bulk }).await.is_err() {
                                 break;
                             }
                             sent += 1;
@@ -920,22 +1135,20 @@ impl RadioInterface {
                     }
                     let late = tokio::time::Instant::now().saturating_duration_since(quiet_until);
                     let answer_start = tokio::time::Instant::now();
-                    let (answer_guard, answer_jitter) = fec::answer_guard();
-                    let clear = *last_heard.lock().expect("last heard lock") + answer_guard;
+                    let wait = fec::quiet_wait(bulk);
+                    let clear = *last_heard.lock().expect("last heard lock") + wait;
                     if answers && tokio::time::Instant::now() < clear {
-                        let jitter = Duration::from_micros(rand::random::<u64>() % (answer_jitter.as_micros() as u64 + 1));
-                        tokio::time::sleep_until(clear + jitter).await;
+                        tokio::time::sleep_until(clear).await;
                     }
                     if answers && fec::answer_waits_for_quiet() {
                         let give_up = tokio::time::Instant::now() + fec::answer_max_wait();
                         loop {
-                            let clear = *last_heard.lock().expect("last heard lock") + answer_guard;
+                            let clear = *last_heard.lock().expect("last heard lock") + wait;
                             let now = tokio::time::Instant::now();
                             if now >= clear || now >= give_up {
                                 break;
                             }
-                            let jitter = Duration::from_micros(rand::random::<u64>() % (answer_jitter.as_micros() as u64 + 1));
-                            tokio::time::sleep_until(clear + jitter).await;
+                            tokio::time::sleep_until(clear.min(give_up)).await;
                         }
                     }
                     let started = tokio::time::Instant::now();
@@ -1011,6 +1224,12 @@ impl Interface for RadioInterface {
     }
 }
 
+/// Whether an announce is signed by the owner of the destination it names. The
+/// signature alone does not say that: it is checked with the key the announce brings along.
+fn is_genuine_announce(packet: &Packet) -> bool {
+    DestinationAnnounce::validate(packet).is_ok_and(|(destination, _)| destination.desc.address_hash == packet.destination)
+}
+
 /// The decode thread: FEC, reassembly and parsing of received frames, off the runtime.
 fn decode(
     heard: std::sync::mpsc::Receiver<Heard>,
@@ -1019,8 +1238,13 @@ fn decode(
     counters: Arc<Mutex<Counters>>,
     traffic: Arc<Traffic>,
     neighbours: Neighbours,
+    queue: Arc<Mutex<TxQueue>>,
     airtime: impl Fn(usize) -> u64,
+    signals: Arc<Signals>,
+    weak: impl Fn(&Packet, i8) -> bool,
+    runtime: tokio::runtime::Handle,
 ) {
+    let waiting = Arc::new(tokio::sync::Semaphore::new(WEAK_WAITING_MAX));
     let mut network = RadioNetwork::new(Coder::new());
     let mut assembled = FrameSegment::<FRAME_SIZE, SEGMENTS>::new();
     while let Ok(Heard { bytes, rssi, now }) = heard.recv() {
@@ -1070,8 +1294,15 @@ fn decode(
                         counters.rx_packets += 1;
                         counters.rx_bytes += bytes.len() as u64;
                     }
+                    queue.lock().expect("tx queue lock").heard(&packet, Duration::from_micros(airtime(bytes.len())), std::time::Instant::now());
+                    let announced = packet.header.packet_type == PacketType::Announce;
+                    // Reticulum would take the path of a forged one.
+                    if announced && !is_genuine_announce(&packet) {
+                        log::debug!("radio: dropped a forged or broken announce for {}", packet.destination);
+                        continue;
+                    }
                     // An announce heard first-hand says who is a direct neighbour, and how loud.
-                    if packet.header.packet_type == PacketType::Announce
+                    if announced
                         && packet.header.hops == 0
                         && let Some(rssi) = rssi
                     {
@@ -1083,6 +1314,25 @@ fn decode(
                                 neighbours.remove(&oldest);
                             }
                         }
+                    }
+                    if packet.header.destination_type == DestinationType::Link
+                        && packet.header.hops == 0
+                        && let Some(rssi) = rssi
+                    {
+                        signals.note_link(&packet.destination, rssi);
+                    }
+                    // Reticulum takes the path of the first copy of an announce it gets, however weak.
+                    if announced
+                        && rssi.is_some_and(|rssi| weak(&packet, rssi))
+                        && let Ok(place) = waiting.clone().try_acquire_owned()
+                    {
+                        let rx_channel = rx_channel.clone();
+                        runtime.spawn(async move {
+                            tokio::time::sleep(WEAK_WAIT).await;
+                            let _ = rx_channel.send(RxMessage { address, packet }).await;
+                            drop(place);
+                        });
+                        continue;
                     }
                     // A plain thread may block on the transport's channel.
                     if rx_channel.blocking_send(RxMessage { address, packet }).is_err() {
@@ -1120,6 +1370,21 @@ mod tests {
     }
 
     #[test]
+    fn an_announce_in_another_nodes_name_is_not_genuine() {
+        use reticulum::destination::{DestinationName, SingleInputDestination};
+        use reticulum::identity::PrivateIdentity;
+        let node = |name: &str| SingleInputDestination::new(PrivateIdentity::new_from_name(name), DestinationName::new("kaonic", "test"));
+        let (victim, mut attacker) = (node("victim"), node("attacker"));
+        let genuine = victim.announce(rand::rngs::OsRng, None).unwrap();
+        assert!(is_genuine_announce(&genuine));
+
+        attacker.desc.address_hash = victim.desc.address_hash;
+        let forged = attacker.announce(rand::rngs::OsRng, None).unwrap();
+        assert!(DestinationAnnounce::validate(&forged).is_ok(), "its signature alone is valid");
+        assert!(!is_genuine_announce(&forged));
+    }
+
+    #[test]
     fn voice_then_control_then_bulk_and_bulk_drops_oldest() {
         let mut queue = TxQueue::default();
         for tag in 0..TX_LIMITS[2] as u8 + 2 {
@@ -1130,14 +1395,131 @@ mod tests {
         queue.push(message(PacketType::Data, DestinationType::Group, PacketContext::None, 2));
         queue.push(message(PacketType::Data, DestinationType::Link, PacketContext::KeepAlive, 3));
         let now = std::time::Instant::now();
-        let first = queue.pop(now).0.unwrap();
+        let first = queue.pop(now).0.unwrap().1;
         assert_eq!(first.packet.header.destination_type, DestinationType::Group, "voice first");
-        assert_eq!(queue.pop(now).0.unwrap().packet.header.packet_type, PacketType::Announce);
-        assert_eq!(queue.pop(now).0.unwrap().packet.context, PacketContext::KeepAlive);
-        let bulk = queue.pop(now).0.unwrap();
+        assert_eq!(queue.pop(now).0.unwrap().1.packet.header.packet_type, PacketType::Announce);
+        assert_eq!(queue.pop(now).0.unwrap().1.packet.context, PacketContext::KeepAlive);
+        let bulk = queue.pop(now).0.unwrap().1;
         assert_eq!(bulk.packet.data.as_slice(), &[3], "the oldest bulk packets were dropped");
         let (next, stale) = queue.pop(now + BULK_SOJOURN * 2);
         assert!(next.is_none());
         assert_eq!(stale, TX_LIMITS[2] as u64 - 1, "bulk that waited too long is dropped");
+    }
+
+    #[test]
+    fn airtime_follows_a_change_of_the_radio_mode() {
+        use crate::radio_config::Modulation;
+        let ofdm = |ofdm_mcs| Some(Tuning::Ofdm(crate::settings::RadioSettings { ofdm_mcs, ofdm_opt: 0, ..crate::settings::RadioSettings::sub_ghz_default() }));
+        let tuning = Mutex::new(ofdm(3));
+        let before = airtime_now(&tuning, 1500);
+        *tuning.lock().unwrap() = ofdm(6);
+        assert!(airtime_now(&tuning, 1500) * 2 < before);
+        *tuning.lock().unwrap() = Some(Tuning::Other(Modulation::Qpsk { fchip: 3, mode: 3 }));
+        assert!(airtime_now(&tuning, 1500) > before, "500 kbit/s: slower than 800");
+    }
+
+    #[test]
+    fn bulk_leaves_room_for_what_others_send() {
+        let mut queue = TxQueue::default();
+        let (now, airtime) = (std::time::Instant::now(), Duration::from_millis(10));
+        let on = |link: u8| {
+            let mut packet = message(PacketType::Data, DestinationType::Link, PacketContext::None, 1).packet;
+            packet.destination = AddressHash::new([link; 16]);
+            packet
+        };
+        let own = on(1).destination;
+        let hear = |queue: &mut TxQueue, link, share: f64| queue.heard(&on(link), SHARED_FOR.mul_f64(share), now);
+        let near = |senders: f64, expected: f64| assert!((senders - expected).abs() < 0.01, "{senders} senders, not {expected}");
+        hear(&mut queue, 1, 0.5);
+        queue.sent_bulk(own, airtime, now);
+        assert_eq!((queue.other_senders(own, now), queue.bulk_next), (0.0, None), "a flow alone keeps its full speed");
+        hear(&mut queue, 2, 0.02);
+        assert_eq!(queue.other_senders(own, now), 0.0, "status messages do not count");
+        hear(&mut queue, 2, 0.01);
+        near(queue.other_senders(own, now), 1.0);
+        queue.sent_bulk(own, airtime, now);
+        assert!(queue.bulk_next.unwrap() <= now + airtime.mul_f64(1.0 + 1.5 * SHARE_WAIT), "a light flow costs less than a full one");
+        hear(&mut queue, 2, 0.3);
+        near(queue.other_senders(own, now), 3.0);
+        queue.sent_bulk(own, airtime, now);
+        assert!(queue.bulk_next.unwrap() > now + airtime * 2);
+        queue.sent_bulk(on(2).destination, airtime, now);
+        near(queue.other_senders(own, now), 2.0);
+        let later = now + SHARED_FOR;
+        queue.sent_bulk(own, airtime, later);
+        assert_eq!(queue.bulk_next, None, "the others stopped");
+        for link in 0..=255 {
+            queue.heard(&on(link), airtime, later);
+        }
+        assert!(queue.bulk_links.len() <= BULK_LINKS_MAX);
+    }
+
+    #[test]
+    fn group_packets_alone_do_not_hold_bulk_back() {
+        let mut queue = TxQueue::default();
+        let group = message(PacketType::Data, DestinationType::Group, PacketContext::None, 1);
+        let now = std::time::Instant::now();
+        queue.bulk_sent = Some(now);
+        queue.heard(&group.packet, Duration::from_millis(5), now);
+        queue.push(group);
+        queue.push(message(PacketType::Data, DestinationType::Link, PacketContext::None, 1));
+        assert_eq!(queue.bulk_held(now), None, "anyone can send one");
+        queue.voice.note(now);
+        assert_eq!(queue.bulk_held(now), Some(VOICE_HOLD));
+    }
+
+    #[test]
+    fn bulk_trickles_while_someone_talks_and_control_does_not_wait() {
+        let mut queue = TxQueue::default();
+        let start = std::time::Instant::now();
+        let bulk = |queue: &mut TxQueue| queue.push(message(PacketType::Data, DestinationType::Link, PacketContext::None, 1));
+        bulk(&mut queue);
+        queue.voice.note(start);
+        assert!(queue.pop(start).0.is_some(), "the first bulk packet of the talk");
+        bulk(&mut queue);
+        queue.push(message(PacketType::Announce, DestinationType::Single, PacketContext::None, 2));
+        assert_eq!(queue.pop(start).0.unwrap().1.packet.header.packet_type, PacketType::Announce);
+        assert!(queue.pop(start).0.is_none(), "bulk waits");
+        assert_eq!(queue.bulk_held(start), Some(VOICE_HOLD), "until the talk is over");
+        queue.voice.note(start + VOICE_HOLD);
+        assert_eq!(queue.bulk_held(start), Some(BULK_DURING_VOICE), "or its turn comes");
+        queue.voice.note(start);
+        assert!(queue.bulk_held(start + VOICE_HOLD).is_none());
+    }
+
+    #[test]
+    fn marked_link_packets_go_as_control() {
+        let mut queue = TxQueue::default();
+        let link = |tag| message(PacketType::Data, DestinationType::Link, PacketContext::None, tag);
+        queue.urgent.mark(&link(2).packet);
+        queue.push(link(1));
+        queue.push(link(2));
+        let start = std::time::Instant::now();
+        queue.voice.note(start);
+        queue.bulk_sent = Some(start);
+        let (class, first) = queue.pop(start).0.unwrap();
+        assert_eq!((class, first.packet.data.as_slice()), (1, &[2][..]), "also while someone talks");
+        assert!(queue.pop(start).0.is_none());
+        queue.push(link(2));
+        assert!(queue.pop(start).0.is_none(), "a mark counts once");
+    }
+
+    #[test]
+    fn bulk_held_back_is_not_stale_by_its_turn() {
+        let start = std::time::Instant::now();
+        for offset in [10, 100, 200, 300, 450] {
+            let mut queue = TxQueue { bulk_sent: Some(start), ..TxQueue::default() };
+            queue.classes[2].push_back((start + Duration::from_millis(offset), message(PacketType::Data, DestinationType::Link, PacketContext::None, 1)));
+            let sent = (0..60).any(|step| {
+                let now = start + Duration::from_millis(step * 20);
+                queue.voice.note(now);
+                queue.pop(now).0.is_some()
+            });
+            assert!(sent, "queued {offset} ms after the last one");
+        }
+        let mut slow = TxQueue::default();
+        slow.sent_bulk(AddressHash::new([1; 16]), Duration::from_millis(210), start);
+        slow.classes[2].push_back((start, message(PacketType::Data, DestinationType::Link, PacketContext::None, 1)));
+        assert!(slow.pop(start + Duration::from_millis(600)).0.is_some(), "packets that take long wait longer");
     }
 }

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kaonic_mesh::settings::RadioSettings;
+use kaonic_mesh::radio_config::Tuning;
 use kaonic_mux::{Kind, Message};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast};
@@ -206,7 +206,7 @@ impl Local {
 struct State {
     me: Option<[u8; 16]>,
     share: f64,
-    settings: Option<RadioSettings>,
+    tuning: Option<Tuning>,
     plugins: BTreeMap<String, Local>,
     /// What each linked node said runs there.
     remote: HashMap<String, HashSet<u64>>,
@@ -238,7 +238,7 @@ impl Bridge {
         let state = State {
             me: None,
             share: share.clamp(0.0, 1.0),
-            settings: None,
+            tuning: None,
             plugins: BTreeMap::new(),
             remote: HashMap::new(),
             installed: None,
@@ -263,9 +263,9 @@ impl Bridge {
         self.lock().me = wire::node_bytes(id);
     }
 
-    /// The radio's settings, for airtime.
-    pub fn set_radio(&self, settings: Option<RadioSettings>) {
-        self.lock().settings = settings;
+    /// What the radio runs, for airtime.
+    pub fn set_radio(&self, tuning: Option<Tuning>) {
+        self.lock().tuning = tuning;
     }
 
     pub fn share(&self) -> f64 {
@@ -386,9 +386,9 @@ impl Bridge {
     }
 
     /// Airtime of a message of `bytes`, in microseconds.
-    fn cost(settings: &Option<RadioSettings>, bytes: usize) -> u64 {
+    fn cost(tuning: &Option<Tuning>, bytes: usize) -> u64 {
         let on_air = bytes + LINK_OVERHEAD;
-        match settings.map(|settings| settings.airtime_us(on_air)).filter(|airtime| *airtime > 0) {
+        match tuning.map(|tuning| tuning.airtime_us(on_air)).filter(|airtime| *airtime > 0) {
             Some(airtime) => airtime,
             None => 1080 + (on_air as u64 * 8 * 1_000_000).div_ceil(NOMINAL_BPS),
         }
@@ -399,7 +399,7 @@ impl Bridge {
         let mut state = self.lock();
         let state = &mut *state;
         let rate = state.share * 1_000_000.0;
-        let capacity = (2.0 * rate).max(2.0 * Self::cost(&state.settings, LINK_PACKET) as f64);
+        let capacity = (2.0 * rate).max(2.0 * Self::cost(&state.tuning, LINK_PACKET) as f64);
         let busy = state.congestion > PAUSE_ABOVE;
         let ids: Vec<String> = state.plugins.iter().filter(|(_, local)| !local.queue.is_empty()).map(|(id, _)| id.clone()).collect();
         if ids.is_empty() {
@@ -419,7 +419,7 @@ impl Bridge {
             let elapsed = local.refilled.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
             local.tokens = (local.tokens + rate * elapsed).min(capacity);
             local.refilled = Some(now);
-            let cost = Self::cost(&state.settings, front.data.len() + wire::DATA_HEADER) as f64;
+            let cost = Self::cost(&state.tuning, front.data.len() + wire::DATA_HEADER) as f64;
             if busy || local.tokens < cost {
                 let needed = if busy || rate <= 0.0 { 0.1 } else { (cost - local.tokens) / rate };
                 let needed = Duration::from_secs_f64(needed.clamp(0.001, 1.0));
@@ -600,7 +600,7 @@ fn running_packet(hashes: &[u64]) -> Option<Vec<u8>> {
 pub fn spawn(app: &App, bridge: Arc<Bridge>) {
     let (Some(links), Some(mesh)) = (app.links.get().cloned(), app.mesh.clone()) else { return };
     bridge.set_node(mesh.identity_hash());
-    bridge.set_radio(mesh.radio_settings());
+    bridge.set_radio(mesh.tuning());
 
     // Frames on the plugin stream.
     let mut received = links.subscribe();
@@ -697,7 +697,7 @@ pub fn spawn(app: &App, bridge: Arc<Bridge>) {
                 sampler.set_congestion(level);
             }
             last = Some((now, airtime));
-            sampler.set_radio(sampled.radio_settings());
+            sampler.set_radio(sampled.tuning());
         }
     });
 

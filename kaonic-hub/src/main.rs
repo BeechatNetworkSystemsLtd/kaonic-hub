@@ -466,7 +466,7 @@ async fn start_mesh(app: App, identity: kaonic_hub::identity::NodeIdentity, args
     // The band's full saved record (Radio page) wins over the older mesh-only record.
     let settings = match kaonic_hub::api::radio_bands::restore_mesh_band(&app, &args.radio).await {
         Some(settings) => settings,
-        None => radio_settings(&app, &args.radio).await,
+        None => kaonic_mesh::radio_config::Tuning::Ofdm(radio_settings(&app, &args.radio).await),
     };
     let config = kaonic_mesh::MeshConfig {
         radio: args.radio.clone(),

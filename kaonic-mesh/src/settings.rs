@@ -64,7 +64,7 @@ const OFDM_KBPS: [[u32; 7]; 4] = [
 /// Nominal occupied bandwidth by option.
 const OFDM_BANDWIDTH_HZ: [u64; 4] = [1_094_000, 552_000, 281_000, 156_000];
 /// Preamble (STF, LTF) and PHY header: about nine 120 µs OFDM symbols.
-const OFDM_OVERHEAD_US: u64 = 1080;
+pub(crate) const OFDM_OVERHEAD_US: u64 = 1080;
 
 impl RadioSettings {
     /// The PHY bit rate, or None for a combination the standard does not define.

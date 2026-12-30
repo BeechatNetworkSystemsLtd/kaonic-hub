@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use kaonic_handshake::Credentials;
-use kaonic_mesh::announce::NodeInfo;
+use kaonic_mesh::announce::{Announced, NodeInfo};
 use kaonic_mesh::links::{Auth, Links};
+use kaonic_mesh::radio_config::{Modulation, Tuning};
 use kaonic_mesh::{Mesh, MeshConfig};
 use kaonic_pki::{CertRequest, Certificate, Identity};
-use kaonic_sim_air::{Air, MediumConfig};
+use kaonic_sim_air::{Air, LinkParams, MediumConfig};
 use kaonic_trust::{Allowlist, Trust};
 use reticulum::identity::PrivateIdentity;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -105,11 +106,18 @@ impl Network {
 
     /// Starts (or restarts, with the same identity) node `n`, called `name` on the air.
     async fn start(&self, n: usize, name: &str) -> Node {
+        self.start_with_gap(n, name, Duration::ZERO).await
+    }
+
+    /// The same, with the node on the air for `gap` before it handles links, as while a hub
+    /// starts on a slow board.
+    async fn start_with_gap(&self, n: usize, name: &str, gap: Duration) -> Node {
         let keys = &self.nodes[n];
         let info = NodeInfo { codename: name.to_owned(), version: "test".into(), is_admin: false, admin_id: Some(self.admin.identity().hash().0) };
-        let config = MeshConfig { radio: format!("air://{}/{name}", self.air.local_addr()), announce_secs: ANNOUNCE_SECS, offline_secs: OFFLINE_SECS, settings: None, ..MeshConfig::default() };
+        let config = MeshConfig { radio: format!("air://{}/{name}", self.air.local_addr()), announce_secs: ANNOUNCE_SECS, offline_secs: OFFLINE_SECS, settings: Some(Tuning::Other(Modulation::Ofdm { mcs: 3, opt: 0 })), ..MeshConfig::default() };
         let identity = PrivateIdentity::new(keys.x25519.clone(), keys.ed25519.clone());
         let mesh = Mesh::start(identity, info, config).await.expect("mesh starts");
+        tokio::time::sleep(gap).await;
         let links = Links::start(mesh.clone(), Some(self.auth(keys)), Box::new(|_| {})).await;
         echo(&links);
         Node { name: name.to_owned(), id: keys.identity().hash().to_hex(), mesh, links }
@@ -337,6 +345,22 @@ async fn a_restarted_opener_links_again_within_seconds() {
 }
 
 /// Both ends restart at the same time: both are new, both may open.
+/// Its peer hears it and opens a link before it handles any. The peer has been up for more
+/// than a minute, so the node does not open one itself.
+#[tokio::test]
+async fn links_opened_while_a_node_starts_are_not_lost() {
+    let net = Network::new(34, 2).await;
+    let (low, high) = if net.nodes[0].identity().hash().to_hex() < net.nodes[1].identity().hash().to_hex() { (0, 1) } else { (1, 0) };
+    let opener = net.start(low, "opener").await;
+    let responder = net.start(high, "responder").await;
+    all_linked(&[&opener, &responder]).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    responder.kill().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let responder = net.start_with_gap(high, "responder", Duration::from_secs(3)).await;
+    recovers("a link opened while its peer started", &opener, &responder, RECOVER_WITHIN).await;
+}
+
 #[tokio::test]
 async fn both_ends_restarting_at_once_link_again() {
     let net = Network::new(110, 2).await;
@@ -413,6 +437,140 @@ async fn a_link_moves_to_another_relay_when_its_relay_goes() {
     eprintln!("RECOVERY relay switch (r2 gone): {:.1} s after the relay went", took.as_secs_f64());
     recovers("r2 went for good (other direction)", &c, &a, RECOVER_WITHIN).await;
     drop(r1);
+}
+
+/// a and c hear each other and the relay r; then they lose each other for good. Their link
+/// moves to r: it takes the link's death (20 s), a new path and at times a second try, but does
+/// not wait for the next regular announce.
+async fn direct_link_moves_to_a_relay(seed: u64) {
+    let net = Network::new(seed, 3).await;
+    let a = net.start(0, "a").await;
+    let r = net.start(1, "r").await;
+    let c = net.start(2, "c").await;
+    all_linked(&[&a, &r, &c]).await;
+    // Past the quick announces after a start.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    net.cut(&a, &c);
+    recovers("a and c lost each other, r hears both", &a, &c, Duration::from_secs(70)).await;
+    recovers("a and c lost each other (other direction)", &c, &a, RECOVER_WITHIN).await;
+    drop(r);
+}
+
+#[tokio::test]
+async fn a_direct_link_moves_to_a_relay_when_the_ends_lose_each_other() {
+    let seeds = std::env::var("KAONIC_TEST_SEEDS").unwrap_or_else(|_| "115".into());
+    for seed in seeds.split(',') {
+        direct_link_moves_to_a_relay(seed.parse().expect("a seed")).await;
+    }
+}
+
+/// A direct path that loses half of what is sent, close to what the radio hears at all.
+const WEAK: LinkParams = LinkParams { loss: 0.5, rssi: -100 };
+
+/// How many of `count` pings are answered, each sent once.
+async fn answered(from: &Node, to: &Node, count: usize) -> usize {
+    let mut answered = 0;
+    for _ in 0..count {
+        answered += usize::from(ping(from, to, Duration::from_millis(1)).await.is_some());
+    }
+    answered
+}
+
+fn hops(from: &Node, to: &Node) -> Option<u8> {
+    from.mesh.peers().iter().find(|peer| peer.id == to.id).map(|peer| peer.hops)
+}
+
+/// a and c hear each other well, then only weakly, while r hears both well: their link moves
+/// to r once they announced twice.
+async fn weak_path_gives_way_to_a_relay(seed: u64) {
+    let net = Network::new(seed, 3).await;
+    let a = net.start(0, "a").await;
+    let r = net.start(1, "r").await;
+    let c = net.start(2, "c").await;
+    all_linked(&[&a, &r, &c]).await;
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    assert_eq!((hops(&a, &c), hops(&c, &a)), (Some(0), Some(0)), "a good direct path is used");
+    net.air.set_link("a", "c", WEAK);
+    let weak = answered(&a, &c, 20).await;
+    for _ in 0..2 {
+        a.mesh.announce_soon();
+        c.mesh.announce_soon();
+        tokio::time::sleep(Duration::from_secs(14)).await;
+    }
+    let relayed = answered(&a, &c, 40).await;
+    eprintln!("WEAK PATH seed {seed}: {weak} of 20 answered on it, {relayed} of 40 after the announces; hops {:?} {:?}", hops(&a, &c), hops(&c, &a));
+    assert!(relayed >= 37, "{relayed} of 40 answered with a good relay in range");
+    drop(r);
+}
+
+#[tokio::test]
+async fn a_weak_direct_path_gives_way_to_a_relay() {
+    let seeds = std::env::var("KAONIC_TEST_SEEDS").unwrap_or_else(|_| "116".into());
+    for seed in seeds.split(',') {
+        weak_path_gives_way_to_a_relay(seed.parse().expect("a seed")).await;
+    }
+}
+
+/// A peer asked for its path answers without its name and network; it stays one of ours.
+#[tokio::test]
+async fn a_path_answer_does_not_make_a_peer_a_stranger() {
+    let net = Network::new(118, 2).await;
+    let a = net.start(0, "a").await;
+    let b = net.start(1, "b").await;
+    all_linked(&[&a, &b]).await;
+    let destination = a.mesh.destination_of(&b.id).expect("b is known").address_hash;
+    let mut heard = a.mesh.subscribe();
+    a.mesh.transport().lock().await.request_path(&destination, None, None).await;
+    let peer = tokio::time::timeout(Duration::from_secs(5), heard.recv()).await.expect("b answers").unwrap();
+    assert_eq!(peer.id, b.id);
+    assert!(matches!(&peer.announced, Announced::Hub(info) if info.codename == "b"), "{:?}", peer.announced);
+}
+
+/// Without a relay, a weak path is still a path.
+#[tokio::test]
+async fn a_weak_path_is_used_when_there_is_no_other() {
+    let net = Network::new(117, 2).await;
+    net.air.set_link("a", "b", LinkParams { loss: 0.1, rssi: -100 });
+    let a = net.start(0, "a").await;
+    let b = net.start(1, "b").await;
+    recovers("a weak path, no relay", &a, &b, Duration::from_secs(20)).await;
+    let answered = answered(&a, &b, 20).await;
+    assert!(answered >= 10, "{answered} of 20 answered");
+}
+
+/// Five nodes that lose a few frames in a hundred; one reboots and is linked to all the others
+/// again soon, not only when somebody's next announce comes.
+async fn reboot_among_many(seed: u64) {
+    const NAMES: [&str; 5] = ["n0", "n1", "n2", "n3", "n4"];
+    let net = Network::new(seed, NAMES.len()).await;
+    for (i, a) in NAMES.iter().enumerate() {
+        for b in &NAMES[i + 1..] {
+            net.air.set_link(a, b, LinkParams { loss: 0.05, rssi: -60 });
+        }
+    }
+    let mut nodes = Vec::new();
+    for (n, name) in NAMES.iter().enumerate() {
+        nodes.push(net.start(n, name).await);
+    }
+    all_linked(&nodes.iter().collect::<Vec<_>>()).await;
+    let index = seed as usize % NAMES.len();
+    let rebooting = nodes.remove(index);
+    rebooting.kill().await;
+    // Past the quick announces of the others and the death of the old links.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let back = net.start(index, NAMES[index]).await;
+    let took = futures_join(nodes.iter().map(|node| ping(&back, node, GIVE_UP))).await;
+    let worst = took.iter().map(|took| took.expect("linked again")).max().expect("others");
+    eprintln!("RECOVERY reboot among many, seed {seed}: all links in {:.1} s; {took:?}", worst.as_secs_f64());
+    assert!(worst <= RECOVER_WITHIN * 2, "linked to all only after {:.1} s", worst.as_secs_f64());
+}
+
+#[tokio::test]
+async fn a_rebooted_node_is_soon_linked_to_all_others() {
+    let seeds = std::env::var("KAONIC_TEST_SEEDS").unwrap_or_else(|_| "130".into());
+    for seed in seeds.split(',') {
+        reboot_among_many(seed.parse().expect("a seed")).await;
+    }
 }
 
 /// Six nodes in range of each other; one is cut off for 30 s and comes back: every link to it

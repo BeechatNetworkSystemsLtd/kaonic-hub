@@ -249,9 +249,9 @@ pub(super) async fn apply_with(app: &App, band: &'static Band, config: BandConfi
     // The mesh keeps its radio on what it was told: tell it first, and put the old settings
     // back if the radio refuses the new ones.
     let mesh = app.mesh.as_ref().filter(|_| is_mesh);
-    let previous = mesh.and_then(|mesh| mesh.radio_settings());
+    let previous = mesh.and_then(|mesh| mesh.tuning());
     if let Some(mesh) = mesh {
-        mesh.set_radio_settings(config.to_settings());
+        mesh.set_tuning(Some(config.tuning()));
     }
     if !emulated(app) {
         let written = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<&'static str>> {
@@ -272,7 +272,7 @@ pub(super) async fn apply_with(app: &App, band: &'static Band, config: BandConfi
             Ok(written) => written,
             Err(error) => {
                 if let Some(mesh) = mesh {
-                    mesh.set_radio_settings(previous);
+                    mesh.set_tuning(previous);
                 }
                 return Err(error);
             }
@@ -301,7 +301,7 @@ pub(super) async fn save(app: &App, band: &Band, config: &BandConfig) -> ApiResu
 }
 
 /// At start, before the mesh: the mesh band's saved record, applied, as the mesh sees it.
-pub async fn restore_mesh_band(app: &App, interface: &str) -> Option<kaonic_mesh::settings::RadioSettings> {
+pub async fn restore_mesh_band(app: &App, interface: &str) -> Option<kaonic_mesh::radio_config::Tuning> {
     let band = BANDS.iter().find(|band| band.interface == interface)?;
     let config = stored(app, band).await;
     if !kaonic_mesh::radio::is_emulated(interface) {
@@ -324,7 +324,7 @@ pub async fn restore_mesh_band(app: &App, interface: &str) -> Option<kaonic_mesh
     }
     let config = config?;
     push_filter(app, band).await;
-    config.to_settings()
+    Some(config.tuning())
 }
 
 /// At start: the mesh band's adaptation (its record was applied before the mesh came up), then
