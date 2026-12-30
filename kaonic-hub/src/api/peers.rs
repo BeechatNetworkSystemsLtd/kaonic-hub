@@ -87,6 +87,7 @@ async fn serials(app: &App) -> std::collections::HashMap<String, String> {
 }
 
 /// What this node knows about trust, to show each peer against.
+#[derive(Default)]
 pub struct Context {
     admin: Option<String>,
     /// The admin's signed list: allowed and blocked identities.
@@ -101,6 +102,49 @@ pub struct Context {
     serials: std::collections::HashMap<String, String>,
     /// Peers whose secure link was lost and is not back, with how long ago.
     lost: std::collections::HashMap<String, std::time::Duration>,
+}
+
+impl Context {
+    /// The nodes known before they are heard: our admin and those on its list.
+    fn known(&self) -> impl Iterator<Item = &String> {
+        self.admin.iter().chain(&self.allowlist).chain(&self.blocked)
+    }
+
+    fn knows(&self, id: &str) -> bool {
+        self.known().any(|known| known == id)
+    }
+
+    /// A secure link to the peer is up, so it is in range even if its announces get lost.
+    fn linked(&self, id: &str) -> bool {
+        self.links.get(id).is_some_and(|link| link.state == "up")
+    }
+
+    fn link(&self, id: &str) -> LinkView {
+        match self.links.get(id) {
+            Some(link) => LinkView {
+                state: match link.state {
+                    "up" => "active",
+                    "failed" => "refused",
+                    "unreachable" => "no_answer",
+                    _ => "pending",
+                },
+                rtt_ms: link.rtt_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX)),
+                detail: link.detail.clone(),
+            },
+            None => LinkView { state: "none", rtt_ms: None, detail: None },
+        }
+    }
+
+    /// Which list the admin's network has `id` on.
+    fn listing(&self, id: &str) -> &'static str {
+        if self.admin.as_deref() == Some(id) || self.allowlist.contains(id) {
+            "whitelist"
+        } else if self.blocked.contains(id) {
+            "blacklist"
+        } else {
+            "none"
+        }
+    }
 }
 
 /// Each peer's signal on the newest frame it sent first-hand over its link; announces alone are
@@ -156,7 +200,7 @@ fn hex(bytes: &[u8]) -> String {
 /// dies about 20 s after its peer goes quiet: a peer whose link died and that has not
 /// announced since is out of range at once. Peers without a link go by announces alone.
 fn in_range(mesh: &Mesh, peer: &Peer, context: &Context) -> bool {
-    mesh.is_online(peer) && context.lost.get(&peer.id).is_none_or(|lost| mesh.unheard_for(peer) < *lost)
+    context.linked(&peer.id) || mesh.is_online(peer) && context.lost.get(&peer.id).is_none_or(|lost| mesh.unheard_for(peer) < *lost)
 }
 
 /// A peer as the API shows it, against this node's trust.
@@ -196,13 +240,7 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
         bearer: "radio",
         // From the admin's signed list, the same on every node. The admin is trusted without
         // being listed.
-        list: if is_admin || context.admin.as_deref() == Some(peer.id.as_str()) || context.allowlist.contains(&peer.id) {
-            "whitelist"
-        } else if context.blocked.contains(&peer.id) {
-            "blacklist"
-        } else {
-            "none"
-        },
+        list: if is_admin { "whitelist" } else { context.listing(&peer.id) },
         trust: TrustView {
             network,
             is_admin,
@@ -214,19 +252,7 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
                 }
             }),
         },
-        link: match context.links.get(&peer.id) {
-            Some(link) => LinkView {
-                state: match link.state {
-                    "up" => "active",
-                    "failed" => "refused",
-                    "unreachable" => "no_answer",
-                    _ => "pending",
-                },
-                rtt_ms: link.rtt_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX)),
-                detail: link.detail.clone(),
-            },
-            None => LinkView { state: "none", rtt_ms: None, detail: None },
-        },
+        link: context.link(&peer.id),
         tunnel_ip: context.tunnels.get(&peer.id).cloned(),
     }
 }
@@ -249,9 +275,9 @@ pub async fn list(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
         .filter(|peer| peer.id != mesh.identity_hash())
         .map(|peer| view(&app, mesh, peer, &context))
         .collect();
-    // Our admin and the nodes on its list are known before they are heard (or again after a
-    // restart): listed offline, never seen.
-    let mut known: Vec<&String> = context.admin.iter().chain(context.allowlist.iter()).collect();
+    // Our admin and the nodes it allows or blocks are known before they are heard (or again after
+    // a restart): listed as never seen.
+    let mut known: Vec<&String> = context.known().collect();
     known.sort();
     known.dedup();
     for id in known {
@@ -262,14 +288,15 @@ pub async fn list(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
     Ok(no_store(axum::Json(peers)))
 }
 
-/// A node of our network not heard since this hub started.
+/// A node the admin's list names, whose announce was not heard since this hub started. Its link
+/// may be up already: the node opens it itself.
 fn unheard(id: &str, context: &Context) -> PeerView {
     PeerView {
         id: id.to_owned(),
         codename: String::new(),
         tag: String::new(),
         version: String::new(),
-        online: false,
+        online: context.linked(id),
         first_seen_ts: 0,
         last_seen_ts: 0,
         hops: None,
@@ -278,10 +305,10 @@ fn unheard(id: &str, context: &Context) -> PeerView {
         last_radio: context.last_radio.get(id).cloned(),
         serial: context.serials.get(id).cloned(),
         bearer: "radio",
-        list: "whitelist",
+        list: context.listing(id),
         trust: TrustView { network: "ours", is_admin: context.admin.as_deref() == Some(id), provisioning: None },
-        link: LinkView { state: "none", rtt_ms: None, detail: None },
-        tunnel_ip: None,
+        link: context.link(id),
+        tunnel_ip: context.tunnels.get(id).cloned(),
     }
 }
 
@@ -290,12 +317,14 @@ pub async fn publish(app: &App, id: &str) {
     let Some(mesh) = app.mesh.as_deref() else {
         return;
     };
-    let Some(peer) = mesh.peers().into_iter().find(|peer| peer.id == id) else {
-        return;
-    };
     let context = context(app).await;
-    app.bus
-        .publish("peers", "peer.updated", view(app, mesh, &peer, &context));
+    let shown = match mesh.peers().into_iter().find(|peer| peer.id == id) {
+        Some(peer) => view(app, mesh, &peer, &context),
+        // Its link can be up before its announce is heard.
+        None if context.knows(id) => unheard(id, &context),
+        None => return,
+    };
+    app.bus.publish("peers", "peer.updated", shown);
 }
 
 #[derive(Deserialize)]
@@ -320,12 +349,12 @@ pub async fn set_list(
             "Only the Kaonic Admin device can change the whitelist and the blacklist.",
         ));
     }
-    let peer = mesh
-        .peers()
-        .into_iter()
-        .find(|peer| peer.id == id)
-        .ok_or_else(|| ApiError::not_found("This device has not been heard."))?;
+    let peer = mesh.peers().into_iter().find(|peer| peer.id == id);
     let context = context(&app).await;
+    // A listed node can be taken off or blocked while it is away.
+    if peer.is_none() && context.listing(&id) == "none" {
+        return Err(ApiError::not_found("This device has not been heard."));
+    }
     // Our admin is trusted by definition: it is never removed or blacklisted.
     let is_our_admin = context.admin.as_deref() == Some(id.as_str());
     if body.list != "whitelist" && is_our_admin {
@@ -333,10 +362,11 @@ pub async fn set_list(
     }
     match body.list.as_str() {
         "whitelist" if is_our_admin || context.allowlist.contains(&id) => {}
-        "whitelist" => match &peer.announced {
+        "whitelist" => match peer.as_ref().map(|peer| &peer.announced) {
+            None => return Err(ApiError::conflict("This device has not been heard yet. Turn it on, then add it.")),
             // Unprovisioned, or ours but not on the allowlist (taken off it, or a run whose
             // answer was lost): provisioning it (again) puts it on.
-            Announced::Hub(info)
+            Some(Announced::Hub(info))
                 if info.admin_id.is_none() || info.admin_id.map(|id| hex(&id)) == context.admin =>
             {
                 if context.blocked.contains(&id) {
@@ -350,7 +380,7 @@ pub async fn set_list(
                     provision::start(&app, id.clone());
                 }
             }
-            Announced::Hub(_) => {
+            Some(Announced::Hub(_)) => {
                 return Err(ApiError::new(
                     axum::http::StatusCode::CONFLICT,
                     "foreign_node",
@@ -372,7 +402,7 @@ pub async fn set_list(
         _ => return Err(ApiError::field("list", "Use whitelist, blacklist or none.")),
     }
     let context = super::peers::context(&app).await;
-    Ok(no_store(axum::Json(view(&app, mesh, &peer, &context))))
+    Ok(no_store(axum::Json(peer.map_or_else(|| unheard(&id, &context), |peer| view(&app, mesh, &peer, &context)))))
 }
 
 async fn set_listing(app: &App, id: &str, listing: provision::Listing) -> ApiResult<bool> {
@@ -427,4 +457,23 @@ pub async fn bearers(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
             last_rssi: counters.last_rssi,
         },
     }])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_with_a_link_up_is_online_before_its_announce_is_heard() {
+        let id = "aa".repeat(16);
+        let with = |state| {
+            let link = kaonic_mesh::links::LinkView { peer: id.clone(), link_id: "01".into(), initiator: false, role: Some("node"), state, rtt_ms: Some(26), since: std::time::Instant::now(), detail: None };
+            unheard(&id, &Context { links: [(id.clone(), link)].into(), ..Context::default() })
+        };
+        let up = with("up");
+        assert!(up.online);
+        assert_eq!((up.link.state, up.link.rtt_ms, up.last_seen_ts), ("active", Some(26), 0));
+        assert!(!with("unreachable").online && !with("opening").online);
+        assert!(!unheard(&id, &Context::default()).online);
+    }
 }

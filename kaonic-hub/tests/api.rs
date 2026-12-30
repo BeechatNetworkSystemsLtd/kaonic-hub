@@ -29,6 +29,10 @@ fn hub(name: &str) -> Hub {
 }
 
 fn hub_with(name: &str, commd: Option<Arc<kaonic_mesh::commd::Commd>>) -> Hub {
+    hub_on(name, commd, None)
+}
+
+fn hub_on(name: &str, commd: Option<Arc<kaonic_mesh::commd::Commd>>, mesh: Option<Arc<kaonic_mesh::Mesh>>) -> Hub {
     let dir = std::env::temp_dir().join(format!("kh-api-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("webui/assets")).unwrap();
@@ -74,7 +78,7 @@ fn hub_with(name: &str, commd: Option<Arc<kaonic_mesh::commd::Commd>>) -> Hub {
         wifi,
         jobs: Jobs::default(),
         ca_pem: std::sync::OnceLock::new(),
-        mesh: None,
+        mesh,
         provisioning: Default::default(),
         radio_stats: Default::default(),
         links: Default::default(),
@@ -1289,4 +1293,35 @@ async fn a_nodes_exit_is_signed_only_after_the_rest_of_its_network_patch_is_take
     assert_eq!((status, error["code"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("peer_unreachable")), "{error}");
     let (status, sharing) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": false } })).await;
     assert_eq!((status, generation(&sharing), &sharing["exits"]), (StatusCode::ACCEPTED, Some(2), &json!([])), "{sharing}");
+}
+
+#[tokio::test]
+async fn the_admin_lists_a_node_it_has_not_heard_since_its_start() {
+    let air = kaonic_sim_air::Air::start("127.0.0.1:0".parse().unwrap(), Default::default(), 1).await.unwrap();
+    let info = kaonic_mesh::announce::NodeInfo { codename: "kaonadm1".into(), version: "test".into(), is_admin: true, admin_id: None };
+    let config = kaonic_mesh::MeshConfig { radio: format!("air://{}/admin", air.local_addr()), settings: None, ..Default::default() };
+    let identity = kaonic_hub::identity::NodeIdentity::generate().unwrap().to_reticulum();
+    let mesh = kaonic_mesh::Mesh::start(identity, info, config).await.unwrap();
+    let mut hub = hub_on("list-unheard", None, Some(mesh));
+    let (_, phrase) = hub.write("POST", "/api/v1/setup/seed-phrase", json!({ "words": 12 })).await;
+    let words: Vec<&str> = phrase["words"].as_array().unwrap().iter().map(|word| word.as_str().unwrap()).collect();
+    let (status, body) = hub.write("POST", "/api/v1/setup", json!({ "mode": "admin", "codename": "kaonadm1", "seed_phrase": words.join(" ") })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let node = kaonic_hub::identity::NodeIdentity::generate().unwrap().public().hash();
+    let admin = hub.app.secrets(|keys| Ok(keys.get(kaonic_hub::api::NODE_IDENTITY).unwrap().expose().to_vec())).await.unwrap();
+    let admin = kaonic_hub::identity::NodeIdentity::from_bytes(&admin.try_into().unwrap());
+    let allowlist = kaonic_trust::Allowlist::sign(admin.signing_key(), 1000, [node]).unwrap().as_bytes().to_vec();
+    hub.app.secrets(move |keys| keys.set(kaonic_hub::api::TRUST_ALLOWLIST, allowlist)).await.unwrap();
+
+    let node = node.to_hex();
+    let path = |id: &str| format!("/api/v1/peers/{id}/list");
+    let shown = |peers: &Value| peers.as_array().unwrap().iter().find(|peer| peer["id"] == node.as_str()).map(|peer| peer["list"].clone());
+    assert_eq!(shown(&hub.get("/api/v1/peers").await.1), Some(json!("whitelist")));
+    let (status, peer) = hub.write("PUT", &path(&node), json!({ "list": "blacklist" })).await;
+    assert_eq!((status, &peer["list"]), (StatusCode::OK, &json!("blacklist")), "{peer}");
+    assert_eq!(shown(&hub.get("/api/v1/peers").await.1), Some(json!("blacklist")), "still there to be unblocked");
+    assert_eq!(hub.write("PUT", &path(&node), json!({ "list": "whitelist" })).await.0, StatusCode::CONFLICT, "adding it needs its answer");
+    let (status, peer) = hub.write("PUT", &path(&node), json!({ "list": "none" })).await;
+    assert_eq!((status, &peer["list"]), (StatusCode::OK, &json!("none")), "{peer}");
+    assert_eq!(hub.write("PUT", &path(&node), json!({ "list": "blacklist" })).await.0, StatusCode::NOT_FOUND, "a node nobody knows");
 }
