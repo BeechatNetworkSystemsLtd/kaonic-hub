@@ -93,11 +93,13 @@ pub struct Floor {
     holder_last: Option<Instant>,
     next_burst: u16,
     ended: Option<Talker>,
+    /// Talker and burst id of the remote burst that ended last.
+    over: Option<([u8; 4], u16)>,
 }
 
 impl Floor {
     pub fn new(me: [u8; 4]) -> Self {
-        Self { me, state: FloorState::Idle, talker: None, last_voice: None, holder_last: None, next_burst: 0, ended: None }
+        Self { me, state: FloorState::Idle, talker: None, last_voice: None, holder_last: None, next_burst: 0, ended: None, over: None }
     }
 
     /// The burst id our next burst gets. Start it at random, so bursts after a restart are
@@ -116,6 +118,7 @@ impl Floor {
 
     fn end_remote(&mut self) -> Option<Talker> {
         let ended = self.talker.take().filter(|_| self.state == FloorState::Receiving);
+        self.over = ended.map(|talker| (talker.talker, talker.burst)).or(self.over);
         self.state = FloorState::Idle;
         ended
     }
@@ -124,6 +127,13 @@ impl Floor {
     /// opened by a packet the admin signed.
     pub fn on_packet(&mut self, packet: &Packet, admin_verified: bool, now: Instant) -> FloorEvent {
         if packet.talker == self.me {
+            return FloorEvent::Ignore;
+        }
+        // A talker that fell silent sends its END as late as listeners stop waiting for it. It
+        // brings only repeated frames, and must not open the burst again. If voice opened it
+        // again before, the END counts.
+        let holds = self.state == FloorState::Receiving && self.talker.is_some_and(|current| (current.talker, current.burst) == (packet.talker, packet.burst));
+        if packet.is_end() && !holds && self.over == Some((packet.talker, packet.burst)) {
             return FloorEvent::Ignore;
         }
         self.last_voice = Some(now);
@@ -230,6 +240,22 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_late_end_does_not_open_its_burst_again() {
+        let now = Instant::now();
+        let mut floor = Floor::new([9; 4]);
+        assert_eq!(floor.on_packet(&packet(1, 7, flags::START), false, now), FloorEvent::Play);
+        assert!(matches!(floor.tick(now + ms(500)), Some(FloorEvent::Ended(_))));
+        // The talker fell silent and let go only after the listeners had.
+        assert_eq!(floor.on_packet(&packet(1, 7, flags::END), false, now + ms(510)), FloorEvent::Ignore);
+        assert_eq!((floor.state(), floor.tick(now + ms(520))), (FloorState::Idle, None));
+        // Its voice coming back does, and so does a burst so short that it is only an END.
+        assert_eq!(floor.on_packet(&packet(1, 7, 0), false, now + ms(530)), FloorEvent::Play);
+        assert_eq!(floor.on_packet(&packet(1, 7, flags::END), false, now + ms(560)), FloorEvent::Play, "now it is the end");
+        assert_eq!(floor.state(), FloorState::Idle);
+        assert_eq!(floor.on_packet(&packet(1, 8, flags::START | flags::END), false, now + ms(900)), FloorEvent::Play);
     }
 
     #[test]

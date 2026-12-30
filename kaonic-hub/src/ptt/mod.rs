@@ -382,6 +382,8 @@ struct DepthView {
 struct Continuity {
     /// Concealed frames since the last played one.
     run: u64,
+    /// Concealed frames that voice followed.
+    lost: u64,
     gaps: u64,
     longest: u64,
     audible: u64,
@@ -398,6 +400,7 @@ impl Continuity {
     fn played(&mut self, depth: Duration) {
         if self.run > 0 {
             self.gaps += 1;
+            self.lost += self.run;
             self.longest = self.longest.max(self.run);
             if self.run >= 3 {
                 self.audible += 1;
@@ -410,6 +413,12 @@ impl Continuity {
     fn concealed(&mut self, depth: Duration) {
         self.run += 1;
         self.sample(depth);
+    }
+
+    /// Frames that were sent and never came. After the last frame heard, only the END tells that
+    /// there was more; without it the talker may just have stopped.
+    fn lost(&self, end_seen: bool) -> u64 {
+        self.lost + if end_seen { self.run } else { 0 }
     }
 
     fn sample(&mut self, depth: Duration) {
@@ -819,7 +828,6 @@ struct BurstRecord {
     started_ms: i64,
     started: Instant,
     frames: u64,
-    lost: u64,
     hops: Option<u8>,
     /// Its END packet arrived (a received burst).
     end_seen: bool,
@@ -1048,6 +1056,8 @@ impl Engine {
         let app = &self.ptt.app;
         let trust = crate::provision::trust(app).await;
         self.gate.set_admin_key(trust.as_ref().map(|trust| *trust.root().public_key()));
+        let blocked = trust.iter().flat_map(|trust| trust.allowlist().blocked()).filter_map(|hash| hash.0.first_chunk().copied());
+        self.gate.set_blocked(blocked.collect());
         self.signing = match trust.filter(|trust| trust.own() == trust.root()) {
             Some(_) => crate::provision::own_identity(app).await.map(|identity| identity.signing_key().clone()),
             None => None,
@@ -1207,7 +1217,7 @@ impl Engine {
             started_ts_ms: record.started_ms,
             duration_ms: record.started.elapsed().as_millis() as u64,
             frames: record.frames,
-            lost_frames: record.lost,
+            lost_frames: record.continuity.lost(record.end_seen),
             hops: record.hops,
             ended,
             gaps: record.continuity.gaps,
@@ -1234,6 +1244,7 @@ impl Engine {
         self.relay.on_sent(&packet, Instant::now());
         crate::telemetry::event(|| packet_event("ptt.tx", &packet, None, "sent"));
         let Some(group) = &self.group else { return };
+        self.note_voice();
         if group.send(&packet.encode()).await {
             self.ptt.snapshot.lock().expect("ptt snapshot lock").stats.tx_packets += 1;
         }
@@ -1335,7 +1346,7 @@ impl Engine {
                 self.encoder = opus::Encoder::with(settings.encoder()).inspect_err(|error| log::warn!("ptt: encoder: {error}")).ok();
                 self.keyed = Some((source, now));
                 let view = self.talker_view(self.me, admin, Some(source));
-                self.tx = Some(BurstRecord { talker: view.clone(), key: (self.me, burst.burst), started_ms: now_ms(), started: Instant::now(), frames: 0, lost: 0, hops: None, end_seen: false, continuity: Continuity::default() });
+                self.tx = Some(BurstRecord { talker: view.clone(), key: (self.me, burst.burst), started_ms: now_ms(), started: Instant::now(), frames: 0, hops: None, end_seen: false, continuity: Continuity::default() });
                 self.set_floor(Some(view));
                 Ok(())
             }
@@ -1405,6 +1416,13 @@ impl Engine {
         });
     }
 
+    /// Tells the mesh that someone talks, so bulk data makes room.
+    fn note_voice(&self) {
+        if let Some(mesh) = &self.ptt.app.mesh {
+            mesh.note_voice();
+        }
+    }
+
     fn on_group(&mut self, message: GroupMessage) {
         let Some(packet) = Packet::decode(&message.payload) else { return };
         let now = Instant::now();
@@ -1426,6 +1444,7 @@ impl Engine {
             self.ptt.snapshot.lock().expect("ptt snapshot lock").stats.refused += 1;
             return;
         }
+        self.note_voice();
         if packet.codec != codec::OPUS16 {
             return;
         }
@@ -1471,7 +1490,7 @@ impl Engine {
                 self.finish_burst(record, ended);
             }
             let view = TalkerView { hops: Some(hops), ..self.talker_view(packet.talker, admin, None) };
-            self.rx = Some(BurstRecord { talker: view.clone(), key, started_ms: now_ms(), started: now, frames: 0, lost: 0, hops: Some(hops), end_seen: false, continuity: Continuity::default() });
+            self.rx = Some(BurstRecord { talker: view.clone(), key, started_ms: now_ms(), started: now, frames: 0, hops: Some(hops), end_seen: false, continuity: Continuity::default() });
             self.set_floor(Some(view));
         } else if let Some(record) = &mut self.rx {
             record.hops = Some(record.hops.map_or(hops, |known| known.min(hops)));
@@ -1620,7 +1639,6 @@ impl Engine {
                 }
                 Playout::Lost => {
                     if let Some(record) = &mut self.rx {
-                        record.lost += 1;
                         record.continuity.concealed(self.jitter.depth());
                     }
                     if let Some(pcm) = self.decoder.as_mut().map(|decoder| decoder.conceal(None)) {
@@ -1729,6 +1747,17 @@ async fn recv_capture(capture: &mut Option<Capture>) -> Option<Vec<i16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_after_the_last_word_is_not_lost_voice() {
+        let mut heard = Continuity::default();
+        heard.played(Duration::ZERO);
+        heard.concealed(Duration::ZERO);
+        heard.played(Duration::ZERO);
+        (0..14).for_each(|_| heard.concealed(Duration::ZERO));
+        assert_eq!(heard.lost(false), 1, "the talker fell silent");
+        assert_eq!(heard.lost(true), 15, "the END says there were more frames");
+    }
 
     #[test]
     fn a_microphone_test_is_measured() {

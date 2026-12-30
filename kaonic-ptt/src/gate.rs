@@ -6,13 +6,14 @@
 //! - An unsigned packet must not use the admin's talker id, nor claim a burst the admin
 //!   opened (a member adding its own audio to it). So only the admin's own packets move its
 //!   replay counter: a member cannot lock the admin out with a forged high one.
+//! - A talker the admin blocked is refused, also while the group key it still holds is read.
 //! - Nothing is taken twice, and no burst older than one already heard from its talker
 //!   ([`Replay`]).
 //!
 //! Members share the group key, so one member can still forge another member's packets; that
 //! is the limit of a shared key. Pure, like the rest of the crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::{Packet, Replay, verify_admin};
@@ -36,6 +37,7 @@ pub struct Gate {
     /// The admin's talker id (the first 4 bytes of its identity hash).
     admin_talker: Option<[u8; 4]>,
     admin_bursts: HashMap<([u8; 4], u16), Instant>,
+    blocked: HashSet<[u8; 4]>,
     replay: Replay,
 }
 
@@ -55,6 +57,11 @@ impl Gate {
         self.replay.protect(talker);
     }
 
+    /// The talker ids of the nodes the admin blocked.
+    pub fn set_blocked(&mut self, talkers: HashSet<[u8; 4]>) {
+        self.blocked = talkers;
+    }
+
     pub fn replay(&mut self) -> &mut Replay {
         &mut self.replay
     }
@@ -69,7 +76,7 @@ impl Gate {
                 return Verdict::Refused;
             }
             true
-        } else if is_admin_talker || self.admin_bursts.contains_key(&key) {
+        } else if is_admin_talker || self.blocked.contains(&packet.talker) || self.admin_bursts.contains_key(&key) {
             return Verdict::Refused;
         } else {
             false
@@ -143,6 +150,18 @@ mod tests {
         restarted.replay().restore([7; 4], 11);
         assert_eq!(restarted.check(&recorded, now), Verdict::Refused);
         assert_eq!(restarted.check(&admin_packet(&admin, 7, 0, 12, true), now), Verdict::Admin);
+    }
+
+    #[test]
+    fn a_blocked_talker_is_refused_until_it_is_allowed_again() {
+        let now = Instant::now();
+        let mut gate = Gate::new();
+        assert_eq!(gate.check(&packet(1, 0, 1, true), now), Verdict::Member);
+        gate.set_blocked([[7; 4]].into());
+        assert_eq!(gate.check(&packet(1, 1, 1, false), now), Verdict::Refused, "also in the middle of a talk");
+        assert_eq!(gate.check(&packet(2, 0, 2, true), now), Verdict::Refused);
+        gate.set_blocked(HashSet::new());
+        assert_eq!(gate.check(&packet(3, 0, 3, true), now), Verdict::Member);
     }
 
     #[test]
