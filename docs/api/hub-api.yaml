@@ -2588,7 +2588,9 @@ paths:
         steps: PREPARE (each node checks), GO (a delay on each node's own timer), CONFIRM on the new
         settings; a node keeps the change only once confirmed. A frequency, channel, spacing,
         modulation or FCS change is called off before anyone moves if a node refuses or does not
-        answer. Hubs up to 0.3.2 get the older one-shot message. Progress is in the band's
+        answer; after the switch everyone goes back unless more than half of the nodes, this device
+        included, are on the new settings. Hubs up to 0.3.2 get the older one-shot message and may
+        stay on the new settings when the others go back. Progress is in the band's
         `pending_switch` and `last_switch`.
       x-role: admin
       parameters:
@@ -2607,10 +2609,19 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [change_id, nodes, stage, switch_in_ms, switch_at_ts_ms]
+                required: [change_id, nodes, unreached, stage, switch_in_ms, switch_at_ts_ms]
                 properties:
                   change_id: { type: string, example: 9f3a01c2 }
                   nodes: { type: integer, description: Nodes with an authenticated link that the change goes to. }
+                  unreached:
+                    type: array
+                    description: 'Nodes of this network on the air without an authenticated link: the change does not reach them and they stay on the old settings.'
+                    items:
+                      type: object
+                      required: [id, codename]
+                      properties:
+                        id: { type: string }
+                        codename: { type: string }
                   stage: { type: string, enum: [preparing] }
                   switch_in_ms: { type: integer, description: 'The latest the switch comes, from now; earlier when every node answers PREPARE at once.' }
                   switch_at_ts_ms: { $ref: '#/components/schemas/TimestampMs', description: 'The same on this device''s clock.' }
@@ -4572,7 +4583,7 @@ components:
     RadioSwitchNodes:
       type: object
       description: The admin's view of each node's answers. Each list holds `{id, codename}`.
-      required: [targets, accepted, refused, missing, confirmed, older_hubs]
+      required: [targets, accepted, refused, missing, confirmed, older_hubs, unreached]
       properties:
         targets: { type: integer }
         accepted: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' } }
@@ -4580,6 +4591,7 @@ components:
         missing: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: Never answered PREPARE; they stay on the old settings. }
         confirmed: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' } }
         older_hubs: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: 'Hubs up to 0.3.2: sent the older message, cannot confirm.' }
+        unreached: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: 'On the air without a secure link: not told, they stay on the old settings. Not counted in `targets`.' }
     RadioSwitchNode:
       type: object
       required: [id, codename]

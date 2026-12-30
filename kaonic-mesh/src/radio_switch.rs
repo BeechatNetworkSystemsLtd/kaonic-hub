@@ -2,8 +2,9 @@
 //!
 //! Every message is acknowledged and resent until it is. PREPARE carries the changed fields and
 //! each node accepts or refuses them; GO gives the delay to the switch, counted from arrival, so
-//! no common clock is needed; CONFIRM, sent on the new settings, makes a node keep them, and a
-//! node not confirmed goes back. CANCEL calls a change off before or after the switch.
+//! no common clock is needed. On the new settings the admin repeats GO to see which nodes it
+//! reaches reliably. Once those are most, CONFIRM makes nodes keep the settings; a node without it
+//! goes back by itself. CANCEL calls a change off before or after the switch.
 //!
 //! Hubs up to 0.3.2 know only `KRC1` (a full record and a delay of at most 60 s); they get it
 //! in the last minute of a hard change.
@@ -40,6 +41,17 @@ pub const LEGACY_MAX_LEAD: Duration = Duration::from_secs(60);
 pub const BURST: usize = 8;
 /// How often the hub calls [`Change::tick`] and [`Follower::tick`].
 pub const TICK: Duration = Duration::from_millis(200);
+/// After an admin that went back falls silent, its nodes' links to it are gone within this, also
+/// on a busy channel.
+const LINK_GONE: Duration = Duration::from_secs(70);
+/// Checks of a node on the new settings that count, and how many of them it must answer: a mode
+/// that hardly works lets single frames through too.
+const PROBES: u32 = 8;
+const PROBES_ANSWERED: u32 = 6;
+/// Copies of a CANCEL on the new settings: a mode that hardly works loses most of them.
+const CANCEL_COPIES: u32 = 8;
+/// The longest a node waits for CONFIRM.
+const MAX_NODE_CONFIRM: Duration = Duration::from_secs(600);
 /// A node forgets a prepared change no GO followed within this.
 pub const PREPARED_LIFE: Duration = MAX_LEAD;
 
@@ -236,25 +248,6 @@ impl Message {
 
 /* ── timing ── */
 
-/// A rough PHY bit rate, for timing estimates.
-pub fn bit_rate_bps(modulation: Modulation) -> u32 {
-    const CHIP_KCHIPS: [u32; 4] = [100, 200, 1000, 2000];
-    const FSK_KSYMBOLS: [u32; 6] = [50, 100, 150, 200, 300, 400];
-    match modulation {
-        Modulation::Off => 50_000,
-        Modulation::Ofdm { mcs, opt } => {
-            let settings = crate::settings::RadioSettings { ofdm_mcs: mcs, ofdm_opt: opt, ..crate::settings::RadioSettings::sub_ghz_default() };
-            settings.bit_rate().unwrap_or(50_000)
-        }
-        // Rate mode 0 spreads the most; each mode halves the spreading.
-        Modulation::Qpsk { fchip, mode } => CHIP_KCHIPS.get(usize::from(fchip)).copied().unwrap_or(100) * 1000 / 32 * (1 << mode.min(4)),
-        Modulation::Fsk { srate, mord, fec, .. } => {
-            let bits = FSK_KSYMBOLS.get(usize::from(srate)).copied().unwrap_or(50) * 1000 * if mord == 1 { 2 } else { 1 };
-            if fec { bits / 2 } else { bits }
-        }
-    }
-}
-
 /// How a change is paced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -266,14 +259,38 @@ pub struct Plan {
     pub round: Duration,
     /// No GO this close to the switch: it could arrive after it.
     pub guard: Duration,
-    /// After the switch, how long the admin sends CONFIRM.
+    /// After the switch, between checks of a node.
+    pub probe: Duration,
+    /// After the switch, how long the admin looks for the nodes.
     pub confirm: Duration,
 }
 
 impl Plan {
-    /// How long a node waits for CONFIRM before it goes back.
+    /// Between copies to a node, and what the last one needs to arrive, on the new settings or
+    /// before the switch.
+    fn pace(&self, switched: bool) -> (Duration, Duration) {
+        if switched { (self.round.max(self.probe), self.guard.max(self.probe)) } else { (self.round, self.guard) }
+    }
+
+    /// The time `count` copies of a message to every node take.
+    fn copies(&self, count: u32, switched: bool) -> Duration {
+        let (round, guard) = self.pace(switched);
+        (round * count + guard).max(Duration::from_secs(3))
+    }
+
+    /// The longest from the end of the checks until a node's link to an admin that went back is gone.
+    fn after_checks(&self) -> Duration {
+        self.copies(3, true) + self.copies(CANCEL_COPIES, true) + LINK_GONE
+    }
+
+    /// How long a node waits for CONFIRM before it goes back: by then an admin that called the
+    /// change off is gone from the new settings, and so is its link.
     pub fn node_confirm(&self) -> Duration {
-        self.confirm + self.round + self.guard
+        self.confirm + self.after_checks()
+    }
+
+    fn node_confirm_ms(&self) -> u32 {
+        u32::try_from(self.node_confirm().as_millis()).unwrap_or(u32::MAX)
     }
 }
 
@@ -288,29 +305,35 @@ pub enum PlanError {
 /// One message and its acknowledgement on the air, with framing and channel access.
 fn exchange_us(modulation: Modulation) -> u64 {
     const BYTES: u64 = 2 * 160;
-    BYTES * 8 * 1_000_000 / u64::from(bit_rate_bps(modulation).max(1)) + 2 * 8_000
+    BYTES * 8 * 1_000_000 / u64::from(modulation.bit_rate_bps().max(1)) + 2 * 8_000
 }
 
 /// Paces a change for `targets` nodes with the slowest round trip `max_rtt`. `now` asks for the
 /// shortest safe lead; `legacy` limits it to what older hubs accept.
 pub fn plan(targets: usize, max_rtt: Duration, from: Modulation, to: Modulation, now: bool, legacy: bool) -> Result<Plan, PlanError> {
     let pacing = TICK * u32::try_from(targets.max(1).div_ceil(BURST)).unwrap_or(u32::MAX);
-    let round_on = |modulation| (Duration::from_micros(exchange_us(modulation) * targets.max(1) as u64).max(pacing) + max_rtt).max(Duration::from_secs(1));
-    let round = round_on(from);
+    let exchange_on = |modulation| Duration::from_micros(exchange_us(modulation) * targets.max(1) as u64).max(pacing) + max_rtt;
+    let round = exchange_on(from).max(Duration::from_secs(1));
+    let probe = exchange_on(to).max(Duration::from_millis(500));
     let guard = max_rtt + Duration::from_millis(500);
     // "Now" allows two copies per phase rather than three.
     let (prepare_base, go_base, rounds) = if now { (Duration::from_secs(2), Duration::from_secs(2), 2) } else { (Duration::from_secs(8), Duration::from_secs(5), 3) };
     let prepare = (round * rounds).max(prepare_base);
     let go = (round * rounds + guard).max(go_base);
-    // Allows for links coming back on the new band.
-    let confirm = (round_on(to) * 3 + Duration::from_secs(30)).max(Duration::from_secs(60));
     if legacy && go > LEGACY_MAX_LEAD {
         return Err(PlanError::TooManyForOlderHubs);
     }
     if prepare + go > MAX_LEAD {
         return Err(PlanError::TooMany);
     }
-    Ok(Plan { prepare, go, round, guard, confirm })
+    let mut plan = Plan { prepare, go, round, guard, probe, confirm: Duration::ZERO };
+    // Allows for links coming back on the new band.
+    let wanted = (probe * (PROBES + 3) + Duration::from_secs(30)).max(Duration::from_secs(60));
+    plan.confirm = wanted.min(MAX_NODE_CONFIRM.saturating_sub(plan.after_checks()));
+    if plan.confirm < (probe * PROBES).max(Duration::from_secs(30)) {
+        return Err(PlanError::TooMany);
+    }
+    Ok(plan)
 }
 
 /* ── the admin ── */
@@ -323,6 +346,12 @@ pub struct Target {
     pub legacy: bool,
     pub prepare: Option<AckStatus>,
     pub go: Option<AckStatus>,
+    /// Reached reliably on the new settings.
+    pub moved: bool,
+    /// The last checks on the new settings, the newest in the lowest bit: whether it answered.
+    probes: u8,
+    /// The newest check is not answered yet.
+    probe_open: bool,
     pub confirm: Option<AckStatus>,
     pub cancel: Option<AckStatus>,
     /// The TX power the node will run (capped to its board).
@@ -336,7 +365,9 @@ pub enum Stage {
     Preparing,
     /// GO is out; the switch is at `Change::switch_at`.
     Scheduled,
-    /// Switched; CONFIRM is out.
+    /// Switched; looking for the nodes on the new settings. None keeps them yet.
+    Checking,
+    /// Most nodes are reached reliably; CONFIRM is out.
     Confirming,
     /// Sending CANCEL until every node acknowledges or `until`; then this device goes back if
     /// `revert`, and the change ends as `outcome`.
@@ -350,7 +381,7 @@ pub enum Outcome {
     Kept,
     /// Called off before the switch; nobody moved.
     Cancelled(CancelReason),
-    /// Called off after the switch, or nobody confirmed: everyone goes back.
+    /// Called off after the switch, or too few nodes got there: everyone goes back.
     Reverted,
 }
 
@@ -358,8 +389,10 @@ pub enum Outcome {
 pub enum CancelReason {
     /// A node's board cannot take a hard change: it would be left behind.
     Refused,
-    /// No node answered PREPARE or GO.
+    /// A node, or all of them, did not answer PREPARE.
     NoAnswer,
+    /// A node accepted the change but did not acknowledge the time to switch.
+    NotReady,
     /// The admin asked.
     Asked,
 }
@@ -436,10 +469,18 @@ impl Change {
                 }
                 target.tx_power = tx_power.or(target.tx_power);
             }
+            Phase::Go if self.stage == Stage::Checking => {
+                // One answer for each check: copies on the way prove nothing more.
+                if status == AckStatus::Accepted && std::mem::take(&mut target.probe_open) {
+                    target.probes |= 1;
+                    target.moved |= target.probes.count_ones() >= PROBES_ANSWERED;
+                }
+            }
             Phase::Go => target.go = Some(status),
             // A confirmation counts only on the new settings.
             Phase::Confirm => {
                 if self.stage == Stage::Confirming {
+                    target.moved = true;
                     target.confirm = Some(status);
                 }
             }
@@ -473,6 +514,17 @@ impl Change {
         self.targets.iter().filter(|(_, t)| t.legacy).map(|(p, _)| p.as_str()).collect()
     }
 
+    /// Every node that follows is on an older hub: hearing anything is the only sign there is.
+    fn only_older(&self) -> bool {
+        !self.legacy().is_empty() && self.accepted().is_empty()
+    }
+
+    /// Nodes told to go back after the switch that did not say they will.
+    pub fn unanswered(&self) -> Vec<&str> {
+        let reverted = self.stage == Stage::Done(Outcome::Reverted);
+        self.targets.iter().filter(|(_, t)| reverted && t.prepare == Some(AckStatus::Accepted) && t.cancel.is_none()).map(|(p, _)| p.as_str()).collect()
+    }
+
     fn due(target: &mut Target, now: Instant, round: Duration, burst: &mut usize) -> bool {
         if *burst == 0 || target.last_sent.is_some_and(|sent| now.duration_since(sent) < round) {
             return false;
@@ -492,7 +544,7 @@ impl Change {
     /// Starts calling the change off: see [`Stage::Cancelling`].
     fn call_off(&mut self, now: Instant, outcome: Outcome, revert: bool) {
         // Going back is timed like the switch: every node gets its copy first.
-        let until = now + (self.plan.round * 3 + self.plan.guard).max(Duration::from_secs(3));
+        let until = now + self.plan.copies(if revert { CANCEL_COPIES } else { 3 }, revert);
         self.stage = Stage::Cancelling { until, outcome, revert };
         self.reset_rounds();
     }
@@ -509,11 +561,13 @@ impl Change {
         if self.cancel.take().is_some() {
             match self.stage {
                 Stage::Preparing | Stage::Scheduled => self.call_off(now, Outcome::Cancelled(CancelReason::Asked), false),
-                Stage::Confirming => self.call_off(now, Outcome::Reverted, true),
+                Stage::Checking | Stage::Confirming => self.call_off(now, Outcome::Reverted, true),
                 Stage::Cancelling { .. } | Stage::Done(_) => {}
             }
         }
-        let round = self.plan.round;
+        let probe = self.plan.probe;
+        let switched = matches!(self.stage, Stage::Checking | Stage::Confirming | Stage::Cancelling { revert: true, .. });
+        let (round, guard) = self.plan.pace(switched);
         let id = self.id;
         let mut burst = BURST;
         match self.stage {
@@ -554,21 +608,46 @@ impl Change {
                     .values()
                     .any(|t| !t.legacy && t.prepare == Some(AckStatus::Accepted) && t.go != Some(AckStatus::Accepted));
                 if now + self.plan.guard >= switch_at && self.is_hard() && unready {
-                    self.call_off(now, Outcome::Cancelled(CancelReason::NoAnswer), false);
+                    self.call_off(now, Outcome::Cancelled(CancelReason::NotReady), false);
                     return self.tick(now, rtt, heard);
                 }
                 if now >= switch_at {
                     let follow = self.count(|t| t.go == Some(AckStatus::Accepted)) + self.legacy().len() * usize::from(self.is_hard());
                     if follow == 0 {
-                        self.call_off(now, Outcome::Cancelled(CancelReason::NoAnswer), false);
+                        self.call_off(now, Outcome::Cancelled(CancelReason::NotReady), false);
                         return self.tick(now, rtt, heard);
                     }
                     actions.push(Action::Switch);
-                    self.stage = Stage::Confirming;
+                    // A soft change moves nobody off the air: nothing to look for.
+                    self.stage = if self.is_hard() { Stage::Checking } else { Stage::Confirming };
                     self.confirm_until = Some(now + self.plan.confirm);
                     self.reset_rounds();
                 } else {
                     self.send_go(now, &rtt, &mut actions, &mut burst);
+                }
+            }
+            Stage::Checking => {
+                let until = self.confirm_until.expect("checking change has a deadline");
+                let legacy_heard = heard && self.only_older();
+                // A node that keeps the new settings may miss a later CANCEL and stay there alone,
+                // so none is told to until most of the mesh is there.
+                if legacy_heard || (self.count(|t| t.moved) + 1) * 2 > self.accepted().len() + 1 {
+                    self.stage = Stage::Confirming;
+                    self.confirm_until = Some(until.max(now + self.plan.copies(3, true)));
+                    self.reset_rounds();
+                    return self.tick(now, rtt, heard);
+                }
+                if now >= until {
+                    self.call_off(now, Outcome::Reverted, true);
+                    return self.tick(now, rtt, heard);
+                }
+                let confirm_ms = self.plan.node_confirm_ms();
+                for (peer, target) in &mut self.targets {
+                    if target.prepare == Some(AckStatus::Accepted) && !target.moved && Self::due(target, now, probe, &mut burst) {
+                        target.probes <<= 1;
+                        target.probe_open = true;
+                        actions.push(Action::Send(peer.clone(), Message::Go { id, in_ms: 0, confirm_ms }));
+                    }
                 }
             }
             Stage::Confirming => {
@@ -580,12 +659,13 @@ impl Change {
                     .map(|(p, _)| p.clone())
                     .collect();
                 let confirmed = !self.confirmed().is_empty();
-                let legacy_heard = heard && self.is_hard() && !self.legacy().is_empty();
+                let legacy_heard = heard && self.is_hard() && self.only_older();
                 // Save with the first confirmation, as the nodes do, so a restart agrees with them.
                 if (confirmed || legacy_heard) && !self.saved {
                     self.saved = true;
                     actions.push(Action::Keep);
                 }
+                // Nodes that did not confirm go back by themselves.
                 if (waiting.is_empty() && confirmed) || (now >= until && (confirmed || legacy_heard)) {
                     self.stage = Stage::Done(Outcome::Kept);
                 } else if now >= until {
@@ -610,7 +690,7 @@ impl Change {
                         actions.push(Action::Revert);
                     }
                     self.stage = Stage::Done(outcome);
-                } else if !revert || now + self.plan.guard < until {
+                } else if !revert || now + guard < until {
                     let left = until.saturating_duration_since(now);
                     for peer in open {
                         let lead = left.saturating_sub((rtt(&peer) / 2).min(Duration::from_secs(2)));
@@ -633,7 +713,7 @@ impl Change {
             return;
         }
         let left = switch_at - now;
-        let confirm_ms = u32::try_from(self.plan.node_confirm().as_millis()).unwrap_or(u32::MAX);
+        let confirm_ms = self.plan.node_confirm_ms();
         let (id, round, hard) = (self.id, self.plan.round, self.is_hard());
         for (peer, target) in &mut self.targets {
             // Late rather than early: a relay that moves first strands the nodes behind it.
@@ -712,6 +792,13 @@ impl Follower {
         }
     }
 
+    /// The radio refused the settings it was to switch to: back to the previous ones.
+    pub fn switch_failed(&mut self, now: Instant) {
+        if let FollowState::Switched { id, next, previous, .. } = self.state {
+            self.state = FollowState::Reverting { id, next, previous, at: now };
+        }
+    }
+
     /// Time left until this node switches, if a switch is scheduled.
     pub fn switch_in(&self, now: Instant) -> Option<Duration> {
         match self.state {
@@ -750,7 +837,7 @@ impl Follower {
             Message::Go { id, in_ms, confirm_ms } => match self.state {
                 FollowState::Prepared { id: held, next, previous, .. } if held == id => {
                     let at = now + Duration::from_millis(u64::from(in_ms)).min(MAX_LEAD);
-                    let confirm = Duration::from_millis(u64::from(confirm_ms)).clamp(Duration::from_secs(30), Duration::from_secs(600));
+                    let confirm = Duration::from_millis(u64::from(confirm_ms)).clamp(Duration::from_secs(30), MAX_NODE_CONFIRM);
                     self.state = FollowState::Scheduled { id, next, previous, at, confirm };
                     vec![ack(id, Phase::Go, AckStatus::Accepted, None)]
                 }
@@ -795,8 +882,9 @@ impl Follower {
         }
     }
 
-    /// `admin_heard`: when a packet from our admin last arrived over its link. Heard after the
-    /// switch, the admin is on the new settings too, which counts as a confirmation.
+    /// `admin_heard`: when a packet from our admin last arrived over its link, while that link is
+    /// up. Heard after the switch and not gone since, the admin keeps the new settings too, which
+    /// counts as a confirmation.
     pub fn tick(&mut self, now: Instant, admin_heard: Option<Instant>) -> Vec<NodeAction> {
         match self.state {
             FollowState::Prepared { id, since, .. } if now.duration_since(since) >= PREPARED_LIFE => {

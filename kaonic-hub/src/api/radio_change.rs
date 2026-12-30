@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use kaonic_mesh::announce::Announced;
+use kaonic_mesh::node::Peer;
 use kaonic_mesh::radio_config::{self, BandConfig, Modulation};
 use kaonic_mesh::radio_switch::{self, Action, CancelReason, Change, Follower, Message, NodeAction, Outcome, PlanError, Stage};
 use kaonic_mux::Kind;
@@ -72,7 +73,14 @@ fn outcome_per_node(change: &Change) -> Vec<Known> {
         .targets
         .iter()
         .map(|(peer, target)| {
-            let (config, source) = if !kept {
+            let stranded = !kept && target.confirm == Some(radio_switch::AckStatus::Accepted) && target.cancel.is_none();
+            let (config, source) = if stranded {
+                // Told to keep the change, then never answered that it was called off.
+                (next.clone(), "confirmed")
+            } else if target.legacy && change.is_hard() && change.stage == Stage::Done(Outcome::Reverted) {
+                // It switched, keeps what it hears anything on, and knows no way back.
+                (next.clone(), "assumed")
+            } else if !kept {
                 (previous.clone(), "stayed")
             } else if target.confirm == Some(radio_switch::AckStatus::Accepted) {
                 (next.clone(), "confirmed")
@@ -93,11 +101,13 @@ struct Run {
     rx_at_switch: Option<u64>,
     finished: Option<(Instant, i64)>,
     codenames: HashMap<String, String>,
+    /// Our nodes on the air without a link, which the change does not reach: id and codename.
+    unreached: Vec<(String, String)>,
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 /// This node's admin (refreshed now and then), and when anything from it last arrived over its
-/// link: a packet, or the link coming up. Heard after a switch, it confirms the switch.
+/// link: a packet, or the link coming up. Heard after a switch and still linked, it confirms it.
 struct AdminSeen {
     id: Option<String>,
     looked_up: Option<Instant>,
@@ -161,7 +171,7 @@ async fn send(app: &App, peer: &str, payload: Vec<u8>) -> bool {
     let mut queue = VecDeque::from([kaonic_mux::Message { kind: Kind::Control, stream: STREAM_RADIO, payload }]);
     let (Some(packet), _) = kaonic_mux::pack(&mut queue, 799) else { return false };
     match app.links.get() {
-        Some(links) => links.send(peer, &packet).await,
+        Some(links) => links.send_urgent(peer, &packet).await,
         None => false,
     }
 }
@@ -174,6 +184,18 @@ async fn audit(app: &App, action: &'static str, detail: String) {
 async fn round_trips(app: &App) -> HashMap<String, Duration> {
     let Some(links) = app.links.get() else { return HashMap::new() };
     links.view().await.into_iter().filter_map(|link| Some((link.peer, Duration::from_millis(link.rtt_ms?)))).collect()
+}
+
+/// The nodes of the network `admin_id` runs that are on the air without a secure link, as
+/// (id, codename): a change does not reach them, and they stay on the old settings.
+fn unreached<'a>(online: impl Iterator<Item = &'a Peer>, targets: &[String], admin_id: Option<[u8; 16]>) -> Vec<(String, String)> {
+    online
+        .filter(|peer| !targets.contains(&peer.id))
+        .filter_map(|peer| match &peer.announced {
+            Announced::Hub(info) if info.admin_id.is_some() && info.admin_id == admin_id => Some((peer.id.clone(), info.codename.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Starts a change from `now` to `next` on the mesh band `band`. `quick` asks for the shortest
@@ -208,8 +230,10 @@ pub(super) async fn start(app: &App, band: &'static Band, now: BandConfig, next:
         if let Some(info) = &info {
             codenames.insert(peer.clone(), info.codename.clone());
         }
-        targets_older.push((peer.clone(), info.as_ref().is_none_or(|info| older(&info.version))));
+        // Its version comes with its announce; until one is heard, take it for a current hub.
+        targets_older.push((peer.clone(), info.as_ref().is_some_and(|info| older(&info.version))));
     }
+    let unreached = app.mesh.as_ref().map(|mesh| unreached(peers.iter().filter(|peer| mesh.is_online(peer)), &targets, mesh.info().admin_id)).unwrap_or_default();
     let rtts = round_trips(app).await;
     let max_rtt = targets.iter().filter_map(|peer| rtts.get(peer)).max().copied().unwrap_or(Duration::from_secs(1));
     let legacy = radio_switch::is_hard(mask) && targets_older.iter().any(|(_, older)| *older);
@@ -232,14 +256,20 @@ pub(super) async fn start(app: &App, band: &'static Band, now: BandConfig, next:
         if run.as_ref().is_some_and(|run| !run.change.is_done()) {
             return Err(busy_error());
         }
-        *run = Some(Run { band, change, rx_at_switch: None, finished: None, codenames });
+        *run = Some(Run { band, change, rx_at_switch: None, finished: None, codenames, unreached: unreached.clone() });
     }
     log::info!("radio: change {id:08x} of the mesh band to {} node(s) (mask {mask:#04x}); switch in about {} s", nodes, estimate.as_secs());
     audit(app, "radio.switch", format!("{} on {nodes} node(s), change {id:08x}", band.interface)).await;
+    if !unreached.is_empty() {
+        let names: Vec<&str> = unreached.iter().map(|(_, codename)| codename.as_str()).collect();
+        log::warn!("radio: change {id:08x} does not reach {}: no secure link", names.join(", "));
+        audit(app, "radio.switch", format!("change {id:08x} does not reach {}: no secure link", names.join(", "))).await;
+    }
     tick(app).await;
     Ok(json!({
         "change_id": format!("{id:08x}"),
         "nodes": nodes,
+        "unreached": unreached_view(&unreached),
         "stage": "preparing",
         "switch_in_ms": estimate.as_millis() as u64,
         "switch_at_ts_ms": crate::clock::now_ms() + estimate.as_millis() as i64,
@@ -262,7 +292,10 @@ pub(super) async fn tick(app: &App) {
     let _one = TICKING.lock().await;
     tick_admin(app).await;
     watch_admin(app).await;
-    let heard = ADMIN_SEEN.lock().expect("admin seen lock").heard;
+    let heard = {
+        let seen = ADMIN_SEEN.lock().expect("admin seen lock");
+        seen.heard.filter(|_| seen.link_up)
+    };
     let actions = {
         let mut follower = FOLLOWER.lock().expect("radio follower lock");
         follower.as_mut().map(|(follower, band)| (follower.tick(Instant::now(), heard), *band))
@@ -341,14 +374,20 @@ fn summary(change: &Change) -> String {
     let outcome = match change.stage {
         Stage::Done(Outcome::Kept) => "kept",
         Stage::Done(Outcome::Reverted) if change.asked => "called off after the switch: every node goes back",
-        Stage::Done(Outcome::Reverted) => "reverted: no node confirmed the new settings",
+        Stage::Done(Outcome::Reverted) => "reverted: too few nodes answered reliably on the new settings",
         Stage::Done(Outcome::Cancelled(CancelReason::Refused)) => "cancelled: a node cannot take it",
-        Stage::Done(Outcome::Cancelled(CancelReason::NoAnswer)) => "cancelled: no node answered",
+        Stage::Done(Outcome::Cancelled(CancelReason::NoAnswer)) if change.accepted().is_empty() => "cancelled: no node answered",
+        Stage::Done(Outcome::Cancelled(CancelReason::NoAnswer)) => "cancelled: not every node answered",
+        Stage::Done(Outcome::Cancelled(CancelReason::NotReady)) => "cancelled: a node accepted it but did not confirm the time to switch",
         Stage::Done(Outcome::Cancelled(CancelReason::Asked)) => "cancelled",
         _ => "in progress",
     };
+    let silent = match change.unanswered().len() {
+        0 => String::new(),
+        silent => format!(", {silent} did not answer the call to go back"),
+    };
     format!(
-        "change {:08x} {outcome}; {} confirmed, {} refused, {} missing, {} on older hubs",
+        "change {:08x} {outcome}; {} confirmed, {} refused, {} missing, {} on older hubs{silent}",
         change.id,
         change.confirmed().len(),
         change.refused().len(),
@@ -404,7 +443,10 @@ async fn run_node_actions(app: &App, band: &'static Band, admin: Option<&str>, a
                 // Supersedes the watch on a change made on this node alone.
                 radio_bands::clear_pending();
                 if let Err(error) = radio_bands::apply_with(app, band, config, None, false).await {
-                    log::warn!("radio: switching failed: {}", error.message);
+                    log::warn!("radio: switching failed: {}; going back", error.message);
+                    if let Some((follower, _)) = FOLLOWER.lock().expect("radio follower lock").as_mut() {
+                        follower.switch_failed(Instant::now());
+                    }
                 }
             }
             NodeAction::Keep(config) => {
@@ -427,12 +469,16 @@ fn stage_name(stage: Stage) -> &'static str {
     match stage {
         Stage::Preparing => "preparing",
         Stage::Scheduled => "scheduled",
-        Stage::Confirming => "confirming",
+        Stage::Checking | Stage::Confirming => "confirming",
         Stage::Done(Outcome::Kept) => "kept",
         Stage::Done(Outcome::Reverted) => "reverted",
         Stage::Done(Outcome::Cancelled(_)) => "cancelled",
         Stage::Cancelling { .. } => "cancelling",
     }
+}
+
+fn unreached_view(unreached: &[(String, String)]) -> Vec<Value> {
+    unreached.iter().map(|(id, codename)| json!({ "id": id, "codename": codename })).collect()
 }
 
 fn nodes_view(run: &Run) -> Value {
@@ -445,6 +491,7 @@ fn nodes_view(run: &Run) -> Value {
         "missing": named(change.missing()),
         "confirmed": named(change.confirmed()),
         "older_hubs": named(change.legacy()),
+        "unreached": unreached_view(&run.unreached),
     })
 }
 
@@ -456,8 +503,8 @@ pub(super) fn view(band: &'static Band) -> Option<Value> {
         return Some(json!({
             "change_id": format!("{:08x}", run.change.id),
             "stage": stage_name(run.change.stage),
-            "switched": matches!(run.change.stage, Stage::Confirming | Stage::Cancelling { revert: true, .. }),
-            "switch_in_ms": (run.change.stage != Stage::Confirming).then(|| switch_in.map(|left| left.as_millis() as u64)).flatten(),
+            "switched": matches!(run.change.stage, Stage::Checking | Stage::Confirming | Stage::Cancelling { revert: true, .. }),
+            "switch_in_ms": (!matches!(run.change.stage, Stage::Checking | Stage::Confirming)).then(|| switch_in.map(|left| left.as_millis() as u64)).flatten(),
             "at_ts_ms": crate::clock::now_ms() + switch_in.map_or(0, |left| left.as_millis() as i64),
             "config": radio_bands::config_view(&run.change.next),
             "nodes": nodes_view(run),
@@ -497,7 +544,27 @@ pub(super) fn last(band: &'static Band) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::older;
+    use super::{older, unreached};
+    use kaonic_mesh::announce::{Announced, NodeInfo};
+    use kaonic_mesh::node::Peer;
+
+    #[test]
+    fn a_change_names_our_nodes_without_a_link() {
+        let peer = |id: &str, admin_id| Peer {
+            id: id.into(),
+            destination: String::new(),
+            announced: Announced::Hub(NodeInfo { codename: format!("node-{id}"), version: "0.4.2".into(), is_admin: false, admin_id }),
+            hops: 1,
+            via: None,
+            rssi: None,
+            first_seen: 0,
+            last_seen: 0,
+        };
+        let peers = [peer("linked", Some([1; 16])), peer("unlinked", Some([1; 16])), peer("foreign", Some([2; 16])), peer("waiting", None)];
+        let found = unreached(peers.iter(), &["linked".to_owned()], Some([1; 16]));
+        assert_eq!(found, [("unlinked".to_owned(), "node-unlinked".to_owned())]);
+        assert!(unreached(peers.iter(), &[], None).is_empty(), "without an admin no node is ours");
+    }
 
     #[test]
     fn hubs_up_to_0_3_2_may_not_know_the_protocol() {

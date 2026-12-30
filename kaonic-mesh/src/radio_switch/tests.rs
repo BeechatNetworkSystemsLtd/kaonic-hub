@@ -12,7 +12,7 @@ fn ms(n: u64) -> Duration {
 const OFDM: Modulation = Modulation::Ofdm { mcs: 6, opt: 0 };
 
 fn small_plan() -> Plan {
-    Plan { prepare: ms(8_000), go: ms(5_000), round: ms(1_000), guard: ms(500), confirm: ms(60_000) }
+    Plan { prepare: ms(8_000), go: ms(5_000), round: ms(1_000), guard: ms(500), probe: ms(500), confirm: ms(60_000) }
 }
 
 fn sends(actions: &[Action]) -> Vec<(&str, &Message)> {
@@ -86,10 +86,10 @@ fn the_plan_scales_and_refuses_what_cannot_fit() {
     assert_eq!(plan(256, ms(3_000), slow, slow, false, false), Err(PlanError::TooMany));
     assert_eq!(plan(200, ms(3_000), slow, slow, false, true), Err(PlanError::TooManyForOlderHubs));
     assert!(plan(0, Duration::ZERO, Modulation::Off, Modulation::Off, false, false).is_ok());
-    assert!(bit_rate_bps(OFDM) > bit_rate_bps(slow));
+    assert!(OFDM.bit_rate_bps() > slow.bit_rate_bps());
     for index in 0..8 {
-        assert!(bit_rate_bps(Modulation::Qpsk { fchip: index, mode: index }) > 0);
-        assert!(bit_rate_bps(Modulation::Fsk { srate: index, midx: 0, mord: 0, bt: 0, fec: false, dw: true, preamble: 8 }) > 0);
+        assert!(Modulation::Qpsk { fchip: index, mode: index }.bit_rate_bps() > 0);
+        assert!(Modulation::Fsk { srate: index, midx: 0, mord: 0, bt: 0, fec: false, dw: true, preamble: 8 }.bit_rate_bps() > 0);
     }
 }
 
@@ -119,19 +119,29 @@ fn a_hard_change_prepares_goes_switches_and_keeps_on_confirmation() {
     let go = change.tick(t + ms(1_200), |p| if p == "b" { ms(2_000) } else { Duration::ZERO }, false);
     assert_eq!(change.stage, Stage::Scheduled);
     let go = sends(&go);
-    assert_eq!(go[0], ("a", &Message::Go { id: 42, in_ms: 5_000, confirm_ms: 61_500 }));
-    assert_eq!(go[1], ("b", &Message::Go { id: 42, in_ms: 4_000, confirm_ms: 61_500 }), "less half the round trip");
+    assert_eq!(go[0], ("a", &Message::Go { id: 42, in_ms: 5_000, confirm_ms: 142_000 }));
+    assert_eq!(go[1], ("b", &Message::Go { id: 42, in_ms: 4_000, confirm_ms: 142_000 }), "less half the round trip");
     change.ack("a", 42, Phase::Go, AckStatus::Accepted, None);
     let again = change.tick(t + ms(2_200), zero, false);
     assert_eq!(sends(&again).iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec!["b"]);
     change.ack("b", 42, Phase::Go, AckStatus::Accepted, None);
     assert!(change.tick(t + ms(5_900), zero, false).is_empty(), "nothing within the guard");
     assert_eq!(change.tick(t + ms(6_200), zero, false), vec![Action::Switch]);
-    assert_eq!(change.stage, Stage::Confirming);
-    assert_eq!(sends(&change.tick(t + ms(6_300), zero, false)).len(), 2);
+    assert_eq!(change.stage, Stage::Checking);
+    let probes = change.tick(t + ms(6_300), zero, false);
+    assert_eq!(sends(&probes)[0], ("a", &Message::Go { id: 42, in_ms: 0, confirm_ms: 142_000 }), "who is there?");
+    for step in 0..5 {
+        assert!(change.ack("a", 42, Phase::Go, AckStatus::Accepted, None));
+        change.ack("a", 42, Phase::Go, AckStatus::Accepted, None);
+        change.tick(t + ms(6_800 + step * 500), zero, false);
+        assert_eq!(change.stage, Stage::Checking, "{} answers are too few, copies do not count", step + 1);
+    }
+    change.ack("a", 42, Phase::Go, AckStatus::Accepted, None);
+    let confirms = change.tick(t + ms(8_900), zero, false);
+    assert_eq!(sends(&confirms), vec![("a", &Message::Confirm { id: 42 }), ("b", &Message::Confirm { id: 42 })], "two of three are");
     change.ack("a", 42, Phase::Confirm, AckStatus::Accepted, None);
     change.ack("b", 42, Phase::Confirm, AckStatus::Accepted, None);
-    assert_eq!(change.tick(t + ms(7_000), zero, false), vec![Action::Keep]);
+    assert_eq!(change.tick(t + ms(9_500), zero, false), vec![Action::Keep]);
     assert_eq!(change.stage, Stage::Done(Outcome::Kept));
 }
 
@@ -171,7 +181,7 @@ fn a_refusal_or_silence_calls_a_hard_change_off_before_anyone_moves() {
     no_go.tick(t + ms(100), zero, false);
     // Called off as GO stops going out, while there is still time before the switch.
     let actions = no_go.tick(t + ms(4_700), zero, false);
-    assert!(matches!(no_go.stage, Stage::Cancelling { outcome: Outcome::Cancelled(CancelReason::NoAnswer), .. }));
+    assert!(matches!(no_go.stage, Stage::Cancelling { outcome: Outcome::Cancelled(CancelReason::NotReady), .. }));
     assert_eq!(sends(&actions), vec![("a", &Message::Cancel { id: 42, in_ms: 0 })]);
 }
 
@@ -204,6 +214,10 @@ fn nobody_confirming_puts_the_admin_back_and_partial_confirmation_keeps() {
         assert!(c.confirmed().is_empty());
         assert_eq!(c.tick(t + ms(5_100), zero, false), vec![Action::Switch]);
         if confirm_a {
+            for step in 0..7 {
+                c.tick(t + ms(5_200 + step * 500), zero, false);
+                c.ack("a", 42, Phase::Go, AckStatus::Accepted, None);
+            }
             c.ack("a", 42, Phase::Confirm, AckStatus::Accepted, None);
         }
         // Packets heard prove nothing on this protocol: only a confirmation keeps.
@@ -215,11 +229,11 @@ fn nobody_confirming_puts_the_admin_back_and_partial_confirmation_keeps() {
     // then too, even once every node has acknowledged, so a relay never moves first.
     assert!(matches!(alone.stage, Stage::Cancelling { outcome: Outcome::Reverted, revert: true, .. }));
     assert!(!actions.contains(&Action::Revert));
-    assert_eq!(sends(&actions), vec![("a", &Message::Cancel { id: 42, in_ms: 3_500 }), ("b", &Message::Cancel { id: 42, in_ms: 3_500 })]);
+    assert_eq!(sends(&actions), vec![("a", &Message::Cancel { id: 42, in_ms: 8_500 }), ("b", &Message::Cancel { id: 42, in_ms: 8_500 })]);
     alone.ack("a", 42, Phase::Cancel, AckStatus::Accepted, None);
     alone.ack("b", 42, Phase::Cancel, AckStatus::Accepted, None);
     assert!(alone.tick(t + ms(65_300), zero, false).is_empty());
-    assert_eq!(alone.tick(t + ms(68_600), zero, false), vec![Action::Revert]);
+    assert_eq!(alone.tick(t + ms(73_700), zero, false), vec![Action::Revert]);
     assert_eq!(alone.stage, Stage::Done(Outcome::Reverted));
     let (partial, actions) = run(true);
     assert_eq!(partial.stage, Stage::Done(Outcome::Kept));
@@ -291,11 +305,11 @@ fn a_cancel_before_the_switch_stops_it_and_after_reverts() {
     assert_eq!(after.tick(t + ms(5_100), zero, false), vec![Action::Switch]);
     after.cancel();
     let actions = after.tick(t + ms(5_200), zero, false);
-    assert_eq!(sends(&actions), vec![("a", &Message::Cancel { id: 42, in_ms: 3_500 })]);
+    assert_eq!(sends(&actions), vec![("a", &Message::Cancel { id: 42, in_ms: 8_500 })]);
     assert!(!actions.contains(&Action::Revert));
     after.ack("a", 42, Phase::Cancel, AckStatus::Accepted, None);
     assert!(after.tick(t + ms(5_300), zero, false).is_empty());
-    assert_eq!(after.tick(t + ms(8_700), zero, false), vec![Action::Revert]);
+    assert_eq!(after.tick(t + ms(13_800), zero, false), vec![Action::Revert]);
     // Called off before any answer came back: the nodes may still hold the PREPARE.
     let mut early = change(next, &[("a", false), ("b", false)], t);
     early.tick(t, zero, false);
@@ -419,4 +433,136 @@ fn a_node_refuses_what_its_board_cannot_take_and_forgets_stale_prepares() {
     assert_eq!(node.current().map(|c| c.0), Some(4));
     node.on_message(t, Message::Prepare { id: 3, mask: LINK, config: next }, now, accept_all);
     assert_eq!(node.current().map(|c| c.0), Some(4));
+}
+
+/// An admin and its nodes, moved in steps of 200 ms; `lost(node, message, at)` drops a message.
+/// Returns the settings the admin and each node end on.
+fn play(nodes: &[&str], lost: impl Fn(&str, &Message, Duration) -> bool) -> (BandConfig, Vec<BandConfig>) {
+    play_with(nodes, Duration::from_secs(25), lost)
+}
+
+/// The same where a link outlives an admin that left by `link_life`.
+fn play_with(nodes: &[&str], link_life: Duration, lost: impl Fn(&str, &Message, Duration) -> bool) -> (BandConfig, Vec<BandConfig>) {
+    let (start, next) = (Instant::now(), BandConfig { channel: 12, ..sample() });
+    let mut admin = change(next, &nodes.iter().map(|node| (*node, false)).collect::<Vec<_>>(), start);
+    let mut admin_on = sample();
+    // Each node: its side, its settings, when it last heard the admin and last shared its settings.
+    let mut sides: Vec<(Follower, BandConfig, Option<Instant>, Instant)> = nodes.iter().map(|_| (Follower::default(), sample(), None, start)).collect();
+    for step in 0..1_500 {
+        let (now, at) = (start + TICK * step, TICK * step);
+        for action in admin.tick(now, zero, false) {
+            match action {
+                Action::Switch => admin_on = next,
+                Action::Revert => admin_on = sample(),
+                Action::Send(peer, message) => {
+                    let index = nodes.iter().position(|node| *node == peer).unwrap();
+                    let (follower, on, heard, _) = &mut sides[index];
+                    if *on != admin_on || lost(&peer, &message, at) {
+                        continue;
+                    }
+                    *heard = Some(now);
+                    for reply in follower.on_message(now, message, *on, accept_all) {
+                        if let NodeAction::Reply(Message::Ack { id, phase, status, tx_power }) = reply {
+                            admin.ack(&peer, id, phase, status, tx_power);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (follower, on, heard, together) in &mut sides {
+            // The link to an admin on other settings is gone after a while.
+            if *on == admin_on {
+                *together = now;
+            }
+            let linked = heard.filter(|_| now.duration_since(*together) < link_life);
+            for action in follower.tick(now, linked) {
+                match action {
+                    NodeAction::Switch(config) | NodeAction::Revert(config) => *on = config,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(admin.is_done());
+    (admin_on, sides.into_iter().map(|(_, on, ..)| on).collect())
+}
+
+#[test]
+fn no_node_is_left_alone_on_the_new_settings() {
+    let nodes = ["a", "b", "c", "d"];
+    let (old, new) = (sample(), BandConfig { channel: 12, ..sample() });
+    let switched = ms(200);
+    assert_eq!(play(&nodes, |_, _, _| false), (new, vec![new; 4]));
+    // Only `a` can be reached on the new settings, and every CANCEL to it is lost.
+    let alone = play(&nodes, |node, message, at| (at > switched && matches!(message, Message::Go { in_ms: 0, .. } | Message::Confirm { .. }) && node != "a") || matches!(message, Message::Cancel { .. }));
+    assert_eq!(alone, (old, vec![old; 4]));
+    // Half of them can be: with the admin most of the mesh, which stays. The others go back.
+    let most = play(&nodes, |node, message, at| at > switched && matches!(message, Message::Go { in_ms: 0, .. } | Message::Confirm { .. }) && node > "b");
+    assert_eq!(most, (new, vec![new, new, old, old]));
+}
+
+#[test]
+fn a_mode_that_hardly_carries_anything_is_not_kept() {
+    let (old, new) = (sample(), BandConfig { channel: 12, ..sample() });
+    // Drops `percent` of what is sent on the new settings, by node and time.
+    let air = |percent: u64, seed: u64| {
+        move |node: &str, _: &Message, at: Duration| {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (at.as_millis() as u64) << 8 ^ u64::from(node.as_bytes()[0]);
+            for _ in 0..3 {
+                x = (x ^ (x >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+            at > ms(200) && (x >> 33) % 100 < percent
+        }
+    };
+    for seed in 1..=200 {
+        assert_eq!(play(&["a", "b", "c"], air(90, seed)), (old, vec![old; 3]), "seed {seed}: 9 of 10 lost");
+        assert_eq!(play_with(&["a", "b", "c"], Duration::from_secs(64), air(90, seed)), (old, vec![old; 3]), "seed {seed}: 9 of 10 lost on a busy channel");
+        assert_eq!(play(&["a", "b", "c"], air(20, seed)), (new, vec![new; 3]), "seed {seed}: 1 of 5 lost");
+    }
+}
+
+#[test]
+fn every_plan_fits_what_nodes_wait_and_leaves_time_for_the_checks() {
+    let modes = [OFDM, Modulation::Ofdm { mcs: 0, opt: 3 }, Modulation::Qpsk { fchip: 0, mode: 0 }, Modulation::Qpsk { fchip: 3, mode: 3 }, Modulation::Fsk { srate: 0, midx: 3, mord: 0, bt: 0, fec: true, dw: true, preamble: 8 }];
+    for (from, to) in modes.iter().flat_map(|from| modes.iter().map(move |to| (*from, *to))) {
+        for (nodes, quick) in [1, 3, 10, 30, 95, 200, 256].into_iter().flat_map(|nodes| [(nodes, false), (nodes, true)]) {
+            let Ok(p) = plan(nodes, ms(300), from, to, quick, false) else { continue };
+            assert!(p.node_confirm() <= MAX_NODE_CONFIRM && p.confirm >= p.probe * PROBES, "{nodes} nodes, {from:?} to {to:?}: {p:?}");
+            let exchange = Duration::from_micros(exchange_us(to) * nodes as u64);
+            assert!(p.copies(CANCEL_COPIES, true) >= exchange * CANCEL_COPIES, "{nodes} nodes, {from:?} to {to:?}: CANCEL does not reach all");
+        }
+        assert!(plan(10, ms(300), from, to, false, false).is_ok(), "{from:?} to {to:?}");
+    }
+}
+
+#[test]
+fn an_older_hub_beside_current_ones_does_not_skip_the_checks() {
+    let t = Instant::now();
+    let mut c = change(BandConfig { channel: 12, ..sample() }, &[("a", false), ("old", true)], t);
+    c.tick(t, zero, false);
+    c.ack("a", 42, Phase::Prepare, AckStatus::Accepted, None);
+    c.tick(t + ms(8_000), zero, false);
+    assert_eq!((c.stage, c.legacy()), (Stage::Scheduled, vec!["old"]));
+    c.ack("a", 42, Phase::Go, AckStatus::Accepted, None);
+    assert_eq!(c.tick(t + ms(13_000), zero, false), vec![Action::Switch]);
+    c.tick(t + ms(13_200), zero, true);
+    assert_eq!(c.stage, Stage::Checking, "packets heard prove nothing here");
+    c.tick(t + ms(73_100), zero, true);
+    assert!(matches!(c.stage, Stage::Cancelling { outcome: Outcome::Reverted, .. }));
+    c.tick(t + ms(90_000), zero, true);
+    assert_eq!((c.stage, c.unanswered()), (Stage::Done(Outcome::Reverted), vec!["a"]));
+}
+
+#[test]
+fn a_node_whose_radio_refuses_the_settings_goes_back_and_never_keeps_them() {
+    let (t, now) = (Instant::now(), sample());
+    let next = BandConfig { channel: 12, ..now };
+    let mut node = Follower::default();
+    node.on_message(t, Message::Prepare { id: 1, mask: LINK, config: next }, now, accept_all);
+    node.on_message(t, Message::Go { id: 1, in_ms: 0, confirm_ms: 60_000 }, now, accept_all);
+    assert_eq!(node.tick(t, None), vec![NodeAction::Switch(next)]);
+    node.switch_failed(t);
+    assert_eq!(node.tick(t + ms(200), Some(t + ms(100))), vec![NodeAction::Revert(now)]);
+    assert!(node.tick(t + ms(60_000), Some(t + ms(59_000))).is_empty());
 }
