@@ -155,6 +155,7 @@ pub fn router(app: App) -> Router {
         .route("/links", get(links::list))
         .route("/media/capabilities", get(media::capabilities))
         .route("/media/session", get(media::session).put(media::start).delete(media::stop))
+        .route("/media/log", get(media::log))
         .route("/media/preview", get(media::preview))
         .route("/ptt", get(ptt::get))
         .route("/ptt/settings", patch(ptt::patch_settings))

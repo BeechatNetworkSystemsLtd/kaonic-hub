@@ -5,6 +5,9 @@
 //!
 //! H.264, H.265 and files travel as MPEG-TS over UDP; MJPEG as RTP/JPEG (RFC 2435).
 
+pub mod inspect;
+pub mod log;
+
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
+
+use self::inspect::{Inspector, frames_in};
+use self::log::{EventLog, Level, Origin, parse_gstreamer};
 
 const TS_PACKET: usize = 188;
 const FILE_EXTENSIONS: [&str; 4] = ["ts", "mp4", "mov", "mkv"];
@@ -38,9 +44,26 @@ const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// A repeated file that ends this fast this many times in a row is not played again.
 const INSTANT_RUN: Duration = Duration::from_secs(2);
 const INSTANT_RUNS: u32 = 5;
+/// A stream without data for this long is reported as silent.
+const SILENT_AFTER: Duration = Duration::from_secs(3);
+/// How long the first data may take before the wait is reported.
+const FIRST_DATA: Duration = Duration::from_secs(10);
+/// Rates are measured over this many seconds; losses are summed up over the longer time.
+const RATE_SECONDS: usize = 5;
+const LOSS_SECONDS: u32 = 15;
+/// Different senders, and different reasons to reject data, remembered in one session.
+const MAX_NOTED: usize = 16;
+/// Errors and warnings are logged. The buffer pool warns at every frame of a loopback camera
+/// although nothing is wrong.
+const GST_DEBUG: &str = "2,v4l2bufferpool:1";
 /// How long capabilities are reused, and how long one probe command may take.
 const CAPABILITIES_FOR: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// GStreamer's first run on a system scans every plugin, which takes this CPU many seconds. The
+/// result is only kept when the scan finishes, so it is given the time.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a request waits for that scan before it answers that the check is still running.
+const SCAN_WAIT: Duration = Duration::from_secs(3);
 
 /// Where video files to stream are kept. A folder whose path has characters outside
 /// `[A-Za-z0-9._/-]` is not used.
@@ -65,7 +88,7 @@ pub struct CameraSize {
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CameraFormat {
-    /// `mjpeg`, `yuyv` or `h264`.
+    /// `mjpeg`, `yuyv`, `h264` or `h265`.
     pub format: String,
     pub sizes: Vec<CameraSize>,
 }
@@ -96,7 +119,11 @@ pub struct Capabilities {
     /// Software H.264 (x264) and camera H.264 (UVC) encoding available to GStreamer.
     pub cpu_h264: bool,
     pub camera_h264: bool,
+    /// GStreamer can carry H.265 from a camera that encodes it.
+    pub camera_h265: bool,
     pub gstreamer: bool,
+    /// GStreamer is still being checked, so the encoders above are not known yet.
+    pub gstreamer_checking: bool,
     pub files: Vec<MediaFile>,
     /// The folder files are read from, if usable.
     pub media_dir: Option<String>,
@@ -113,6 +140,7 @@ pub fn parse_formats(text: &str) -> Vec<CameraFormat> {
                 "MJPG" => "mjpeg",
                 "YUYV" => "yuyv",
                 "H264" => "h264",
+                "HEVC" => "h265",
                 _ => "",
             };
             formats.push(CameraFormat { format: format.to_owned(), sizes: Vec::new() });
@@ -133,15 +161,91 @@ pub fn parse_formats(text: &str) -> Vec<CameraFormat> {
     formats
 }
 
-/// Runs a probe at low priority, killed if it takes too long.
-async fn run(program: &str, args: &[&str]) -> Option<String> {
-    let child = tokio::process::Command::new("nice").args(["-n", "10", program]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
-    let output = tokio::time::timeout(PROBE_TIMEOUT, child).await.ok()?.ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+#[derive(Debug, PartialEq)]
+enum Probe {
+    Output(String),
+    /// It ran and said no.
+    Failed,
+    /// It could not run, or was killed: this says nothing about what was asked.
+    Broken,
+    TimedOut,
 }
 
-async fn has_element(name: &str) -> bool {
-    run("gst-inspect-1.0", &["--exists", name]).await.is_some()
+/// Runs a probe at low priority, killed if it takes longer than `limit`.
+async fn probe(program: &str, args: &[&str], limit: Duration) -> Probe {
+    let child = tokio::process::Command::new("nice").args(["-n", "10", program]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
+    match tokio::time::timeout(limit, child).await {
+        Err(_) => Probe::TimedOut,
+        Ok(Ok(output)) if output.status.success() => Probe::Output(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(Ok(output)) if output.status.code().is_some() => Probe::Failed,
+        Ok(_) => Probe::Broken,
+    }
+}
+
+async fn run(program: &str, args: &[&str]) -> Option<String> {
+    match probe(program, args, PROBE_TIMEOUT).await {
+        Probe::Output(text) => Some(text),
+        Probe::Failed | Probe::Broken | Probe::TimedOut => None,
+    }
+}
+
+/// The GStreamer elements streams are made with.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Elements {
+    gstreamer: bool,
+    x264: bool,
+    uvc_h264: bool,
+    h265: bool,
+}
+
+/// Found once: elements only change with the system image.
+static ELEMENTS: tokio::sync::Mutex<Option<Elements>> = tokio::sync::Mutex::const_new(None);
+
+/// Whether GStreamer has `name`; `None` when the check did not finish. A check that broke counts
+/// as "no" for now and clears `sure`.
+async fn has_element(name: &str, sure: &mut bool) -> Option<bool> {
+    match probe("gst-inspect-1.0", &["--exists", name], SCAN_TIMEOUT).await {
+        Probe::Output(_) => Some(true),
+        Probe::Failed => Some(false),
+        Probe::Broken => {
+            *sure = false;
+            Some(false)
+        }
+        Probe::TimedOut => None,
+    }
+}
+
+async fn find_elements() -> Option<Elements> {
+    // Held during the scan, so there is one at a time and the others wait for its result.
+    let mut known = ELEMENTS.lock().await;
+    if known.is_some() {
+        return *known;
+    }
+    let mut sure = true;
+    if !has_element("udpsink", &mut sure).await? {
+        return Some(Elements::default());
+    }
+    let found = Elements {
+        gstreamer: true,
+        x264: has_element("x264enc", &mut sure).await?,
+        uvc_h264: has_element("uvch264src", &mut sure).await?,
+        h265: has_element("h265parse", &mut sure).await?,
+    };
+    if sure {
+        *known = Some(found);
+    }
+    Some(found)
+}
+
+/// The elements, or `None` while they are still being checked. The check runs on its own task,
+/// so it goes on when the caller stops waiting.
+async fn elements() -> Option<Elements> {
+    tokio::time::timeout(SCAN_WAIT, tokio::spawn(find_elements())).await.ok()?.ok()?
+}
+
+/// Starts the GStreamer check, so it is usually done before anyone asks.
+pub fn warm_up() {
+    tokio::spawn(find_elements());
 }
 
 async fn cameras() -> Vec<Camera> {
@@ -196,17 +300,22 @@ pub async fn capabilities() -> Capabilities {
     {
         return capabilities.clone();
     }
-    let gstreamer = has_element("udpsink").await;
+    let elements = elements().await;
+    let found = elements.unwrap_or_default();
     let capabilities = Capabilities {
         cameras: cameras().await,
-        cpu_h264: gstreamer && has_element("x264enc").await,
-        camera_h264: gstreamer && has_element("uvch264src").await,
-        gstreamer,
+        cpu_h264: found.x264,
+        camera_h264: found.uvc_h264,
+        camera_h265: found.h265,
+        gstreamer: found.gstreamer,
+        gstreamer_checking: elements.is_none(),
         files: files(),
         media_dir: media_dir().map(|dir| dir.to_string_lossy().into_owned()),
         mtu: vpn_mtu(),
     };
-    *cached = Some((Instant::now(), capabilities.clone()));
+    if !capabilities.gstreamer_checking {
+        *cached = Some((Instant::now(), capabilities.clone()));
+    }
     capabilities
 }
 
@@ -217,15 +326,34 @@ pub async fn capabilities() -> Capabilities {
 pub enum Codec {
     Mjpeg,
     H264,
+    H265,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Encoder {
-    /// The camera encodes (MJPEG, or H.264 on a UVC H.264 camera).
+    /// The camera encodes (MJPEG, H.265, or H.264 on a UVC H.264 camera).
     Camera,
     /// x264 on this node's CPU.
     Cpu,
+}
+
+impl Source {
+    fn describe(&self) -> String {
+        match self {
+            Source::Camera { device, width, height, fps, codec, encoder, .. } => {
+                let codec = match codec {
+                    Codec::Mjpeg => "MJPEG",
+                    Codec::H264 => "H.264",
+                    Codec::H265 => "H.265",
+                };
+                let by = if *encoder == Encoder::Cpu { ", encoded by this node" } else { "" };
+                format!("{device}, {codec} {width}x{height} at {fps} fps{by}")
+            }
+            Source::File { name, repeat } => format!("the file {name}{}", if *repeat { ", repeated" } else { "" }),
+            Source::Udp { port } => format!("streams arriving on UDP port {port}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -243,12 +371,30 @@ pub enum Output {
     Host { address: SocketAddr },
 }
 
+impl Output {
+    fn describe(&self) -> String {
+        match self {
+            Output::Peer { peer_id, address } => format!("node {} ({address})", peer_id.chars().take(8).collect::<String>()),
+            Output::Host { address } => address.to_string(),
+        }
+    }
+}
+
 /// How the stream is carried, as browsers need to know to decode it.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Format {
     Mpegts,
     RtpJpeg,
+}
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Format::Mpegts => "MPEG-TS",
+            Format::RtpJpeg => "RTP/JPEG",
+        }
+    }
 }
 
 /// Recognises a stream from a datagram: MPEG-TS sync byte or an RTP/JPEG header.
@@ -296,6 +442,16 @@ pub fn pipeline(source: &Source, camera: Option<&Camera>, file: Option<&Path>, p
                         peak = kbps * 1200
                     ))
                 }
+                // The bitrate is the camera's own: V4L2 has no common way to set it.
+                (Codec::H265, Encoder::Camera) => {
+                    if !camera.offers("h265", *width, *height, *fps) {
+                        return Err(format!("The camera has no H.265 at {width}x{height} and {fps} fps."));
+                    }
+                    tokens(&format!(
+                        "v4l2src device={device} ! video/x-h265,stream-format=byte-stream,alignment=au,width={width},height={height},framerate={fps}/1 ! h265parse config-interval=-1 ! mpegtsmux alignment=7 !"
+                    ))
+                }
+                (Codec::H265, Encoder::Cpu) => return Err("This node cannot encode H.265; only a camera can.".into()),
                 (Codec::H264, Encoder::Cpu) => {
                     let input = if camera.offers("yuyv", *width, *height, *fps) {
                         format!("v4l2src device={device} ! video/x-raw,format=YUY2,width={width},height={height},framerate={fps}/1")
@@ -335,24 +491,85 @@ pub fn pipeline(source: &Source, camera: Option<&Camera>, file: Option<&Path>, p
 pub struct Stats {
     pub in_packets: AtomicU64,
     pub in_bytes: AtomicU64,
-    pub sent_packets: AtomicU64,
-    pub dropped: AtomicU64,
+    pub frames: AtomicU64,
+    pub keyframes: AtomicU64,
+    /// Packets missing from the stream as it arrived.
+    pub lost: AtomicU64,
     /// Datagrams from senders not allowed, too large, or not of the stream's format.
     pub rejected: AtomicU64,
-    pub send_errors: AtomicU64,
+    /// Datagrams that browsers were too slow to take.
+    pub preview_missed: AtomicU64,
     /// When the last datagram arrived, in ms since the session started.
     pub last_in_ms: AtomicU64,
+    /// Over the last seconds; frames per second times ten.
+    pub in_kbps: AtomicU64,
+    pub fps_x10: AtomicU64,
+}
+
+/// What went to one output.
+#[derive(Default)]
+struct OutputStats {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    frames: AtomicU64,
+    kbps: AtomicU64,
+    /// Not sent: the queue was full, or the datagram waited in it for too long.
+    dropped_full: AtomicU64,
+    dropped_late: AtomicU64,
+    errors: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl OutputStats {
+    fn count(&self, result: std::io::Result<usize>, bytes: usize, frames: u32) {
+        match result {
+            Ok(_) => {
+                self.packets.fetch_add(1, Ordering::Relaxed);
+                self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                self.frames.fetch_add(frames.into(), Ordering::Relaxed);
+            }
+            Err(error) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                *self.last_error.lock().expect("media output lock") = Some(error.to_string());
+            }
+        }
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped_full.load(Ordering::Relaxed) + self.dropped_late.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StatsView {
     pub in_packets: u64,
+    pub in_bytes: u64,
+    /// Over the last seconds, like `fps`.
     pub in_kbps: u64,
+    pub fps: f64,
+    pub frames: u64,
+    pub keyframes: u64,
+    pub lost: u64,
+    /// Time since the last datagram arrived; null before the first.
+    pub silent_ms: Option<u64>,
     pub sent_packets: u64,
     pub dropped: u64,
     pub rejected: u64,
     pub send_errors: u64,
     pub previews: usize,
+    pub preview_missed: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OutputStatsView {
+    pub packets: u64,
+    pub bytes: u64,
+    pub frames: u64,
+    pub kbps: u64,
+    pub dropped_full: u64,
+    pub dropped_late: u64,
+    pub errors: u64,
+    pub last_error: Option<String>,
 }
 
 /// What browsers receive on the preview socket.
@@ -392,23 +609,22 @@ pub fn ts_chunks(datagram: &[u8], mtu: u32) -> impl Iterator<Item = &[u8]> {
 /// Who may feed a session: loopback for a GStreamer child, VPN peers for a received stream.
 pub type Allow = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
+/// A datagram waiting for its turn: when it arrived and the frames counted in it.
+type Queued = (Instant, Bytes, u32);
+
 /// Sends one paced output from its queue, dropping what waited too long.
-async fn paced(mut queue: mpsc::Receiver<(Instant, Bytes)>, socket: Arc<UdpSocket>, address: SocketAddr, kbps: u32, stats: Arc<Stats>) {
+async fn paced(mut queue: mpsc::Receiver<Queued>, socket: Arc<UdpSocket>, address: SocketAddr, kbps: u32, stats: Arc<OutputStats>) {
     let mut pace = Pace::new(kbps);
-    while let Some((arrived, data)) = queue.recv().await {
+    while let Some((arrived, data, frames)) = queue.recv().await {
         if arrived.elapsed() > MAX_LAG {
-            stats.dropped.fetch_add(1, Ordering::Relaxed);
+            stats.dropped_late.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let wait = pace.wait(data.len(), Instant::now());
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        if socket.send_to(&data, address).await.is_ok() {
-            stats.sent_packets.fetch_add(1, Ordering::Relaxed);
-        } else {
-            stats.send_errors.fetch_add(1, Ordering::Relaxed);
-        }
+        stats.count(socket.send_to(&data, address).await, data.len(), frames);
     }
 }
 
@@ -416,20 +632,42 @@ struct Relay {
     started: Instant,
     input: UdpSocket,
     allow: Allow,
-    outputs: Vec<Output>,
+    outputs: Vec<(Output, Arc<OutputStats>)>,
     mtu: u32,
     pace_kbps: u32,
     stats: Arc<Stats>,
     preview: broadcast::Sender<PreviewEvent>,
     format: Arc<Mutex<Option<Format>>>,
+    log: Arc<EventLog>,
+}
+
+/// Things to say only once in a session.
+#[derive(Default)]
+struct Noted(Vec<(IpAddr, &'static str)>);
+
+impl Noted {
+    fn first(&mut self, from: IpAddr, what: &'static str) -> bool {
+        let new = self.0.len() < MAX_NOTED && !self.0.contains(&(from, what));
+        if new {
+            self.0.push((from, what));
+        }
+        new
+    }
 }
 
 impl Relay {
+    fn reject(&self, noted: &mut Noted, from: IpAddr, why: &'static str) {
+        self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+        if noted.first(from, why) {
+            self.log.warn(Origin::Stream, format!("Data from {from} is ignored: {why}."));
+        }
+    }
+
     async fn run(self) {
         let send = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
             Ok(socket) => Arc::new(socket),
             Err(error) => {
-                log::warn!("media: no socket to send on: {error}");
+                self.log.error(Origin::Stream, format!("No socket to send on: {error}. The stream cannot run."));
                 return;
             }
         };
@@ -438,67 +676,92 @@ impl Relay {
         let mut queues = Vec::new();
         let mut hosts = Vec::new();
         let mut workers = Vec::new();
-        for output in &self.outputs {
+        for (output, stats) in &self.outputs {
             match output {
                 Output::Peer { address, .. } => {
                     let (sender, receiver) = mpsc::channel(PACE_QUEUE);
-                    workers.push(tokio::spawn(paced(receiver, send.clone(), *address, self.pace_kbps, self.stats.clone())));
-                    queues.push(sender);
+                    workers.push(tokio::spawn(paced(receiver, send.clone(), *address, self.pace_kbps, stats.clone())));
+                    queues.push((sender, stats));
                 }
-                Output::Host { address } => hosts.push(*address),
+                Output::Host { address } => hosts.push((*address, stats)),
             }
         }
         let _workers = AbortOnDrop(workers);
         let mut buffer = vec![0u8; 65536];
+        let mut noted = Noted::default();
+        let mut senders: Vec<IpAddr> = Vec::new();
+        let mut inspector = Inspector::default();
         loop {
-            let Ok((length, from)) = self.input.recv_from(&mut buffer).await else { break };
+            let (length, from) = match self.input.recv_from(&mut buffer).await {
+                Ok((length, from)) => (length, from.ip()),
+                Err(error) => {
+                    self.log.error(Origin::Stream, format!("Receiving the stream failed: {error}. Trying again."));
+                    tokio::time::sleep(RETRY_AFTER).await;
+                    continue;
+                }
+            };
             let datagram = &buffer[..length];
-            if length > MAX_DATAGRAM || !(self.allow)(from.ip()) {
-                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            if length > MAX_DATAGRAM {
+                self.reject(&mut noted, from, "its packets are too large");
+                continue;
+            }
+            if !(self.allow)(from) {
+                self.reject(&mut noted, from, "it is not a node of this network");
                 continue;
             }
             let Some(kind) = sniff(datagram) else {
-                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                self.reject(&mut noted, from, "it is neither MPEG-TS nor RTP/JPEG");
                 continue;
             };
-            {
+            let known = {
                 let mut known = self.format.lock().expect("media format lock");
-                match *known {
-                    None => {
-                        *known = Some(kind);
-                        let _ = self.preview.send(PreviewEvent::Format(kind));
-                    }
-                    Some(format) if format != kind => {
-                        self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    Some(_) => {}
+                let before = *known;
+                known.get_or_insert(kind);
+                before
+            };
+            match known {
+                None => {
+                    let _ = self.preview.send(PreviewEvent::Format(kind));
+                    self.log.info(Origin::Stream, format!("The first data came after {:.1} s: {} from {from}.", self.started.elapsed().as_secs_f32(), kind.name()));
                 }
+                Some(format) if format != kind => {
+                    self.reject(&mut noted, from, "its format is not the one this stream began with, so stop and start here to follow it");
+                    continue;
+                }
+                Some(_) => {}
             }
+            if !senders.contains(&from) && senders.len() < MAX_NOTED {
+                if !senders.is_empty() {
+                    self.log.warn(Origin::Stream, format!("{from} sends to this stream too, besides {}: two streams on one port break the picture.", senders[0]));
+                }
+                senders.push(from);
+            }
+            let seen = inspector.see(kind, datagram);
             self.stats.in_packets.fetch_add(1, Ordering::Relaxed);
             self.stats.in_bytes.fetch_add(length as u64, Ordering::Relaxed);
-            self.stats.last_in_ms.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            self.stats.frames.fetch_add(seen.frames.into(), Ordering::Relaxed);
+            self.stats.keyframes.fetch_add(seen.keyframes.into(), Ordering::Relaxed);
+            self.stats.lost.fetch_add(seen.lost.into(), Ordering::Relaxed);
+            // Never 0, which stands for "nothing yet".
+            self.stats.last_in_ms.store((self.started.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
             let data = Bytes::copy_from_slice(datagram);
             if self.preview.receiver_count() > 0 {
                 let _ = self.preview.send(PreviewEvent::Packet(data.clone()));
             }
-            for address in &hosts {
+            for (address, stats) in &hosts {
                 // Hosts are on a local network: the datagram goes as it came.
-                if send.send_to(&data, address).await.is_ok() {
-                    self.stats.sent_packets.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                }
+                stats.count(send.send_to(&data, address).await, length, seen.frames);
             }
             if queues.is_empty() {
                 continue;
             }
             let arrived = Instant::now();
-            let parts: Vec<Bytes> = if kind == Format::Mpegts { ts_chunks(&data, self.mtu).map(|part| data.slice_ref(part)).collect() } else { vec![data] };
-            for queue in &queues {
-                for part in &parts {
-                    if queue.try_send((arrived, part.clone())).is_err() {
-                        self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            let parts: Vec<(Bytes, u32)> =
+                if kind == Format::Mpegts { ts_chunks(&data, self.mtu).map(|part| (data.slice_ref(part), frames_in(kind, part))).collect() } else { vec![(data, seen.frames)] };
+            for (queue, stats) in &queues {
+                for (part, frames) in &parts {
+                    if queue.try_send((arrived, part.clone(), *frames)).is_err() {
+                        stats.dropped_full.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -511,6 +774,151 @@ struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+}
+
+/* ── watching the stream ── */
+
+/// Totals at one moment, to tell rates and losses from the difference.
+#[derive(Clone, Default)]
+struct Totals {
+    packets: u64,
+    bytes: u64,
+    frames: u64,
+    lost: u64,
+    /// Bytes sent, dropped and failed for each output.
+    outputs: Vec<(u64, u64, u64)>,
+}
+
+/// Looks at a session every second: measures its rates, and logs when the data stops, comes
+/// back, gets lost or cannot be sent.
+struct Monitor {
+    started: Instant,
+    stats: Arc<Stats>,
+    outputs: Vec<(Output, Arc<OutputStats>)>,
+    format: Arc<Mutex<Option<Format>>>,
+    child: Arc<Child>,
+    log: Arc<EventLog>,
+    pace_kbps: u32,
+    consumer: bool,
+}
+
+impl Monitor {
+    fn totals(&self) -> Totals {
+        let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
+        Totals {
+            packets: load(&self.stats.in_packets),
+            bytes: load(&self.stats.in_bytes),
+            frames: load(&self.stats.frames),
+            lost: load(&self.stats.lost),
+            outputs: self.outputs.iter().map(|(_, stats)| (load(&stats.bytes), stats.dropped(), load(&stats.errors))).collect(),
+        }
+    }
+
+    async fn run(self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut samples: VecDeque<(Instant, Totals)> = VecDeque::new();
+        let mut losses = self.totals();
+        let mut failing = vec![false; self.outputs.len()];
+        let mut silent_since: Option<Instant> = None;
+        let mut waited = false;
+        let mut seconds = 0;
+        loop {
+            tick.tick().await;
+            seconds += 1;
+            let totals = self.totals();
+            samples.push_back((Instant::now(), totals.clone()));
+            if samples.len() > RATE_SECONDS + 1 {
+                samples.pop_front();
+            }
+            self.measure(&samples);
+            self.check_sending(&samples, &mut failing);
+            if seconds % LOSS_SECONDS == 0 {
+                self.report_losses(&losses, &totals);
+                losses = totals;
+            }
+            // A file that played to its end is rightly silent.
+            if !self.child.ended.load(Ordering::Relaxed) {
+                self.check_silence(&mut silent_since, &mut waited);
+            }
+        }
+    }
+
+    fn measure(&self, samples: &VecDeque<(Instant, Totals)>) {
+        let (Some((from, first)), Some((to, last))) = (samples.front(), samples.back()) else { return };
+        let ms = to.duration_since(*from).as_millis() as u64;
+        if ms == 0 {
+            return;
+        }
+        self.stats.in_kbps.store((last.bytes - first.bytes) * 8 / ms, Ordering::Relaxed);
+        self.stats.fps_x10.store((last.frames - first.frames) * 10_000 / ms, Ordering::Relaxed);
+        for (index, (_, stats)) in self.outputs.iter().enumerate() {
+            stats.kbps.store((last.outputs[index].0 - first.outputs[index].0) * 8 / ms, Ordering::Relaxed);
+        }
+    }
+
+    fn check_silence(&self, silent_since: &mut Option<Instant>, waited: &mut bool) {
+        let last = self.stats.last_in_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            if !*waited && self.started.elapsed() >= FIRST_DATA {
+                *waited = true;
+                let message = if self.consumer { "Nothing has arrived yet. Check that the other node streams to this one, on this port." } else { "The source has given no video yet." };
+                self.log.warn(Origin::Stream, message);
+            }
+            return;
+        }
+        let last_at = self.started + Duration::from_millis(last);
+        match *silent_since {
+            None if last_at.elapsed() >= SILENT_AFTER => {
+                *silent_since = Some(last_at);
+                let message = if self.consumer { "Nothing arrives from the sender any more." } else { "The source gives no video any more, although it has not reported an error." };
+                self.log.error(Origin::Stream, message);
+            }
+            Some(since) if last_at > since => {
+                *silent_since = None;
+                self.log.info(Origin::Stream, format!("Video is back after {} s.", since.elapsed().as_secs()));
+            }
+            _ => {}
+        }
+    }
+
+    fn check_sending(&self, samples: &VecDeque<(Instant, Totals)>, failing: &mut [bool]) {
+        let (Some((_, first)), Some((_, last))) = (samples.front(), samples.back()) else { return };
+        for (index, (output, stats)) in self.outputs.iter().enumerate() {
+            let (sent, errors) = (last.outputs[index].0 - first.outputs[index].0, last.outputs[index].2 - first.outputs[index].2);
+            if errors > 0 && !failing[index] {
+                failing[index] = true;
+                let error = stats.last_error.lock().expect("media output lock").clone().unwrap_or_default();
+                self.log.error(Origin::Stream, format!("Sending to {} fails: {error}.", output.describe()));
+            } else if errors == 0 && sent > 0 && failing[index] {
+                failing[index] = false;
+                self.log.info(Origin::Stream, format!("Sending to {} works again.", output.describe()));
+            }
+        }
+    }
+
+    fn report_losses(&self, before: &Totals, now: &Totals) {
+        let lost = now.lost - before.lost;
+        if lost > 0 {
+            let packets = match *self.format.lock().expect("media format lock") {
+                Some(Format::Mpegts) => (now.bytes - before.bytes) / TS_PACKET as u64,
+                _ => now.packets - before.packets,
+            };
+            let share = lost as f64 * 100.0 / (lost + packets) as f64;
+            let place = if self.consumer { "on the way here" } else { "between GStreamer and the hub" };
+            self.log.warn(Origin::Stream, format!("{lost} packets ({share:.1} %) were lost {place} in the last {LOSS_SECONDS} s."));
+        }
+        for (index, (output, _)) in self.outputs.iter().enumerate() {
+            let dropped = now.outputs[index].1 - before.outputs[index].1;
+            if dropped > 0 {
+                let kbps = self.stats.in_kbps.load(Ordering::Relaxed);
+                self.log.warn(
+                    Origin::Stream,
+                    format!("{dropped} packets to {} were dropped in the last {LOSS_SECONDS} s: the stream has {kbps} kbit/s and the radio gets at most {}.", output.describe(), self.pace_kbps),
+                );
+            }
+        }
     }
 }
 
@@ -532,6 +940,7 @@ pub struct OutputView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
     pub address: String,
+    pub stats: OutputStatsView,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -557,7 +966,7 @@ struct Child {
 
 struct Session {
     source: Source,
-    outputs: Vec<Output>,
+    outputs: Vec<(Output, Arc<OutputStats>)>,
     started: Instant,
     started_ts_ms: i64,
     stats: Arc<Stats>,
@@ -570,11 +979,12 @@ struct Session {
 pub struct Media {
     session: Mutex<Option<Session>>,
     preview: broadcast::Sender<PreviewEvent>,
+    pub log: Arc<EventLog>,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Media { session: Mutex::new(None), preview: broadcast::channel(256).0 }
+        Media { session: Mutex::new(None), preview: broadcast::channel(256).0, log: Arc::default() }
     }
 }
 
@@ -605,6 +1015,13 @@ impl Media {
         self.preview.receiver_count()
     }
 
+    /// A browser was too slow for `packets` of the stream.
+    pub fn preview_missed(&self, packets: u64) {
+        if let Some(session) = self.session.lock().expect("media lock").as_ref() {
+            session.stats.preview_missed.fetch_add(packets, Ordering::Relaxed);
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.session.lock().expect("media lock").is_some()
     }
@@ -627,45 +1044,63 @@ impl Media {
         let stats = Arc::new(Stats::default());
         let format = Arc::new(Mutex::new(None));
         let child = Arc::new(Child::default());
+        let outputs: Vec<(Output, Arc<OutputStats>)> = start.outputs.into_iter().map(|output| (output, Arc::default())).collect();
         let relay = Relay {
             started,
             input,
             allow,
-            outputs: start.outputs.clone(),
+            outputs: outputs.clone(),
             mtu: start.mtu,
             pace_kbps: start.pace_kbps,
             stats: stats.clone(),
             preview: self.preview.clone(),
             format: format.clone(),
+            log: self.log.clone(),
         };
-        let mut tasks = vec![tokio::spawn(relay.run())];
-        if let Some(arguments) = pipeline {
-            let repeat = matches!(start.source, Source::File { repeat: true, .. });
-            tasks.push(tokio::spawn(supervise(arguments, repeat, child.clone())));
-        }
-        let tasks = AbortOnDrop(tasks);
+        let monitor = Monitor {
+            started,
+            stats: stats.clone(),
+            outputs: outputs.clone(),
+            format: format.clone(),
+            child: child.clone(),
+            log: self.log.clone(),
+            pace_kbps: start.pace_kbps,
+            consumer: matches!(start.source, Source::Udp { .. }),
+        };
         let mut session = self.session.lock().expect("media lock");
         if session.is_some() {
             return Err("busy".into());
         }
-        *session = Some(Session { source: start.source, outputs: start.outputs, started, started_ts_ms: crate::clock::now() * 1000, stats, format, child, _tasks: tasks });
+        let to = outputs.iter().map(|(output, _)| output.describe()).collect::<Vec<_>>().join(", ");
+        self.log.info(Origin::Stream, format!("Started: {}{}.", start.source.describe(), if to.is_empty() { String::new() } else { format!(", to {to}") }));
+        let mut tasks = vec![tokio::spawn(relay.run()), tokio::spawn(monitor.run())];
+        if let Some(arguments) = pipeline {
+            let repeat = matches!(start.source, Source::File { repeat: true, .. });
+            tasks.push(tokio::spawn(supervise(arguments, repeat, child.clone(), self.log.clone())));
+        }
+        let tasks = AbortOnDrop(tasks);
+        *session = Some(Session { source: start.source, outputs, started, started_ts_ms: crate::clock::now() * 1000, stats, format, child, _tasks: tasks });
         Ok(())
     }
 
     pub fn stop(&self) -> bool {
-        let stopped = self.session.lock().expect("media lock").take().is_some();
-        if stopped {
-            let _ = self.preview.send(PreviewEvent::Stopped);
-        }
-        stopped
+        let Some(session) = self.session.lock().expect("media lock").take() else { return false };
+        let _ = self.preview.send(PreviewEvent::Stopped);
+        self.log.info(
+            Origin::Stream,
+            format!("Stopped on request after {} s and {} frames.", session.started.elapsed().as_secs(), session.stats.frames.load(Ordering::Relaxed)),
+        );
+        true
     }
 
     pub fn view(&self) -> Option<SessionView> {
         let session = self.session.lock().expect("media lock");
         let session = session.as_ref()?;
-        let seconds = session.started.elapsed().as_secs_f64().max(1.0);
         let stats = &session.stats;
-        let silent_ms = (session.started.elapsed().as_millis() as u64).saturating_sub(stats.last_in_ms.load(Ordering::Relaxed));
+        let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
+        let last_in_ms = load(&stats.last_in_ms);
+        let silent_ms = (session.started.elapsed().as_millis() as u64).saturating_sub(last_in_ms);
+        let total = |value: fn(&OutputStats) -> u64| session.outputs.iter().map(|(_, stats)| value(stats)).sum();
         // A child that failed and was started again counts as running once data flows again.
         let state = if session.child.ended.load(Ordering::Relaxed) {
             State::Ended
@@ -681,21 +1116,41 @@ impl Media {
             outputs: session
                 .outputs
                 .iter()
-                .map(|output| match output {
-                    Output::Peer { peer_id, address } => OutputView { kind: "peer", peer_id: Some(peer_id.clone()), address: address.to_string() },
-                    Output::Host { address } => OutputView { kind: "host", peer_id: None, address: address.to_string() },
+                .map(|(output, stats)| {
+                    let (kind, peer_id, address) = match output {
+                        Output::Peer { peer_id, address } => ("peer", Some(peer_id.clone()), address),
+                        Output::Host { address } => ("host", None, address),
+                    };
+                    let stats = OutputStatsView {
+                        packets: load(&stats.packets),
+                        bytes: load(&stats.bytes),
+                        frames: load(&stats.frames),
+                        kbps: load(&stats.kbps),
+                        dropped_full: load(&stats.dropped_full),
+                        dropped_late: load(&stats.dropped_late),
+                        errors: load(&stats.errors),
+                        last_error: stats.last_error.lock().expect("media output lock").clone(),
+                    };
+                    OutputView { kind, peer_id, address: address.to_string(), stats }
                 })
                 .collect(),
             format: *session.format.lock().expect("media format lock"),
             started_ts_ms: session.started_ts_ms,
             stats: StatsView {
-                in_packets: stats.in_packets.load(Ordering::Relaxed),
-                in_kbps: (stats.in_bytes.load(Ordering::Relaxed) as f64 * 8.0 / 1000.0 / seconds) as u64,
-                sent_packets: stats.sent_packets.load(Ordering::Relaxed),
-                dropped: stats.dropped.load(Ordering::Relaxed),
-                rejected: stats.rejected.load(Ordering::Relaxed),
-                send_errors: stats.send_errors.load(Ordering::Relaxed),
+                in_packets: load(&stats.in_packets),
+                in_bytes: load(&stats.in_bytes),
+                in_kbps: load(&stats.in_kbps),
+                fps: load(&stats.fps_x10) as f64 / 10.0,
+                frames: load(&stats.frames),
+                keyframes: load(&stats.keyframes),
+                lost: load(&stats.lost),
+                silent_ms: (last_in_ms > 0).then_some(silent_ms),
+                sent_packets: total(|stats| stats.packets.load(Ordering::Relaxed)),
+                dropped: total(OutputStats::dropped),
+                rejected: load(&stats.rejected),
+                send_errors: total(|stats| stats.errors.load(Ordering::Relaxed)),
                 previews: self.preview.receiver_count(),
+                preview_missed: load(&stats.preview_missed),
             },
             error: session.child.error.lock().expect("media error lock").clone(),
         })
@@ -704,7 +1159,7 @@ impl Media {
 
 fn gst_command(arguments: &[String]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("nice");
-    command.args(["-n", "10", "gst-launch-1.0", "-q", "-e"]).args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    command.args(["-n", "10", "gst-launch-1.0", "-q", "-e"]).args(arguments).env("GST_DEBUG", GST_DEBUG).env("GST_DEBUG_NO_COLOR", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     // The child dies with the hub, even when the hub exits without unwinding. `nice` execs,
     // and the setting survives the exec.
     #[cfg(target_os = "linux")]
@@ -715,9 +1170,22 @@ fn gst_command(arguments: &[String]) -> tokio::process::Command {
     command
 }
 
+/// How the child ended, for the log.
+fn describe_exit(status: std::io::Result<std::process::ExitStatus>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        Ok(status) if status.signal() == Some(libc::SIGKILL) => "was killed (perhaps the node ran out of memory)".into(),
+        Ok(status) => match (status.signal(), status.code()) {
+            (Some(signal), _) => format!("crashed with signal {signal}"),
+            (_, code) => format!("ended with code {}", code.unwrap_or_default()),
+        },
+        Err(error) => format!("was lost: {error}"),
+    }
+}
+
 /// Runs the GStreamer child at a lower priority than the radio. It is started again after a
 /// failure and at the end of a repeated file; the last failure is kept for the session view.
-async fn supervise(arguments: Vec<String>, repeat: bool, report: Arc<Child>) {
+async fn supervise(arguments: Vec<String>, repeat: bool, report: Arc<Child>, log: Arc<EventLog>) {
     let fail = |message: String| {
         *report.error.lock().expect("media error lock") = Some(message);
         report.failed.store(true, Ordering::Relaxed);
@@ -727,32 +1195,54 @@ async fn supervise(arguments: Vec<String>, repeat: bool, report: Arc<Child>) {
         let mut child = match gst_command(&arguments).spawn() {
             Ok(child) => child,
             Err(error) => {
+                log.error(Origin::Gstreamer, format!("GStreamer could not start: {error}."));
                 fail(format!("GStreamer could not start: {error}."));
                 tokio::time::sleep(RETRY_AFTER).await;
                 continue;
             }
         };
         let started = Instant::now();
+        log.info(Origin::Gstreamer, format!("GStreamer started: {}", arguments.join(" ")));
         let mut last: VecDeque<String> = VecDeque::new();
         if let Some(stderr) = child.stderr.take() {
             let mut reader = BufReader::new(stderr);
             let mut line = Vec::new();
+            let mut speaks = Level::Info;
             while reader.read_until(b'\n', &mut line).await.is_ok_and(|read| read > 0) {
+                let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+                line.clear();
+                let (level, message) = parse_gstreamer(&text);
+                // A line without a level goes on about the one before.
+                if message.is_empty() {
+                    continue;
+                }
+                if let Some(level) = level {
+                    speaks = level;
+                }
+                let debug = message != text;
+                log.add(speaks, Origin::Gstreamer, message);
+                if debug {
+                    continue;
+                }
                 if last.len() == STDERR_LINES {
                     last.pop_front();
                 }
-                last.push_back(String::from_utf8_lossy(&line).trim_end().chars().take(300).collect());
-                line.clear();
+                last.push_back(text.chars().take(300).collect());
             }
         }
-        let clean = child.wait().await.is_ok_and(|status| status.success());
+        let status = child.wait().await;
+        let clean = status.as_ref().is_ok_and(|status| status.success());
+        let exit = describe_exit(status);
+        let ran = started.elapsed().as_secs();
         let quick = started.elapsed() < INSTANT_RUN;
         instant_runs = if quick { instant_runs + 1 } else { 0 };
         if clean && !repeat {
             report.ended.store(true, Ordering::Relaxed);
+            log.info(Origin::Stream, format!("The file played to its end after {ran} s."));
             return;
         }
         if instant_runs >= INSTANT_RUNS {
+            log.error(Origin::Stream, "The stream ends as soon as it starts; it is not started again.");
             fail("The stream ends as soon as it starts; it is not started again.".into());
             return;
         }
@@ -760,8 +1250,8 @@ async fn supervise(arguments: Vec<String>, repeat: bool, report: Arc<Child>) {
             report.failed.store(false, Ordering::Relaxed);
         } else {
             let detail = last.into_iter().collect::<Vec<_>>().join(" ");
-            log::warn!("media: GStreamer ended, starting it again: {detail}");
-            fail(if detail.is_empty() { "The stream's GStreamer process ended.".into() } else { detail });
+            log.error(Origin::Gstreamer, format!("GStreamer {exit} after {ran} s; it is started again in {} s.", RETRY_AFTER.as_secs()));
+            fail(if detail.is_empty() { format!("GStreamer {exit}.") } else { detail });
         }
         if quick || !clean {
             tokio::time::sleep(RETRY_AFTER).await;
@@ -803,6 +1293,31 @@ mod tests {
         assert!(pipeline(&camera_source(640, 480, 30, Codec::H264, Encoder::Camera), Some(&camera), None, 5000, 786).is_err());
     }
 
+    #[tokio::test]
+    async fn a_probe_that_runs_out_of_time_is_not_a_failure() {
+        assert_eq!(probe("sleep", &["5"], Duration::from_millis(50)).await, Probe::TimedOut);
+        assert_eq!(probe("false", &[], PROBE_TIMEOUT).await, Probe::Failed);
+        assert_eq!(probe("no-such-program", &[], PROBE_TIMEOUT).await, Probe::Failed);
+        assert_eq!(probe("echo", &["yes"], PROBE_TIMEOUT).await, Probe::Output("yes\n".into()));
+    }
+
+    #[test]
+    fn h265_comes_only_from_a_camera_that_encodes_it() {
+        let listing = "\t[0]: 'HEVC' (HEVC, compressed)\n\t\tSize: Discrete 640x360\n\t\t\tInterval: Discrete 0.067s (15.000 fps)\n";
+        let camera = Camera { device: "/dev/video10".into(), name: "H.265 camera".into(), formats: parse_formats(listing) };
+        assert_eq!(camera.formats[0].format, "h265");
+        let build = |camera: &Camera, fps, encoder| pipeline(&camera_source(640, 360, fps, Codec::H265, encoder), Some(camera), None, 5000, 786);
+        let line = build(&camera, 15, Encoder::Camera).unwrap().join(" ");
+        assert_eq!(
+            line,
+            "v4l2src device=/dev/video10 ! video/x-h265,stream-format=byte-stream,alignment=au,width=640,height=360,framerate=15/1 ! h265parse config-interval=-1 ! mpegtsmux alignment=7 ! \
+             udpsink host=127.0.0.1 port=5000 sync=false async=false"
+        );
+        assert!(build(&camera, 30, Encoder::Camera).is_err());
+        assert!(build(&camera, 15, Encoder::Cpu).is_err());
+        assert!(build(&brio(), 30, Encoder::Camera).is_err());
+    }
+
     #[test]
     fn file_paths_stay_one_argument_and_names_are_plain() {
         let source = Source::File { name: "clip.ts".into(), repeat: false };
@@ -824,6 +1339,38 @@ mod tests {
     }
 
     #[test]
+    fn silence_and_its_end_are_logged_once() {
+        let (stats, log) = (Arc::new(Stats::default()), Arc::new(EventLog::default()));
+        let mut monitor = Monitor {
+            started: Instant::now() - Duration::from_secs(60),
+            stats: stats.clone(),
+            outputs: Vec::new(),
+            format: Arc::default(),
+            child: Arc::default(),
+            log: log.clone(),
+            pace_kbps: 1200,
+            consumer: true,
+        };
+        let (mut since, mut waited) = (None, false);
+        let mut look = |monitor: &Monitor| {
+            monitor.check_silence(&mut since, &mut waited);
+            monitor.check_silence(&mut since, &mut waited);
+            log.view(None, 0).events.last().map(|event| event.message.clone()).unwrap_or_default()
+        };
+        assert!(look(&monitor).starts_with("Nothing has arrived yet."));
+        stats.last_in_ms.store(20_000, Ordering::Relaxed);
+        assert!(look(&monitor).starts_with("Nothing arrives"));
+        stats.last_in_ms.store(monitor.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        assert_eq!(look(&monitor), "Video is back after 40 s.");
+        assert_eq!(log.view(None, 0).events.len(), 3);
+        monitor.consumer = false;
+        stats.lost.store(5, Ordering::Relaxed);
+        stats.in_packets.store(95, Ordering::Relaxed);
+        monitor.report_losses(&Totals::default(), &monitor.totals());
+        assert!(look(&monitor).starts_with("5 packets (5.0 %) were lost"));
+    }
+
+    #[test]
     fn pacing_spreads_datagrams_at_the_rate() {
         let mut pace = Pace::new(1000);
         let now = Instant::now();
@@ -840,16 +1387,18 @@ mod tests {
         let input = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let to = input.local_addr().unwrap();
         let stats = Arc::new(Stats::default());
+        let (output, log) = (Arc::new(OutputStats::default()), Arc::new(EventLog::default()));
         let relay = Relay {
             started: Instant::now(),
             input,
             allow: Arc::new(|ip: IpAddr| ip.is_loopback()),
-            outputs: vec![Output::Peer { peer_id: "p".into(), address: peer.local_addr().unwrap() }],
+            outputs: vec![(Output::Peer { peer_id: "p".into(), address: peer.local_addr().unwrap() }, output.clone())],
             mtu: 786,
             pace_kbps: 100_000,
             stats: stats.clone(),
             preview: broadcast::channel(16).0,
             format: Arc::new(Mutex::new(None)),
+            log: log.clone(),
         };
         let task = tokio::spawn(relay.run());
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -863,6 +1412,9 @@ mod tests {
         assert_eq!((first, second), (752, 564));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(stats.rejected.load(Ordering::Relaxed), 2);
+        assert_eq!((output.packets.load(Ordering::Relaxed), output.bytes.load(Ordering::Relaxed)), (2, 1316));
+        let events = log.view(None, 0).events;
+        assert_eq!(events.iter().filter(|event| event.level == Level::Warn).count(), 2, "{events:?}");
         task.abort();
     }
 }

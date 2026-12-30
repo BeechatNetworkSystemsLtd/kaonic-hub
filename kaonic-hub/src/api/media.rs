@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -17,6 +17,7 @@ use super::{Json, no_store};
 use crate::app::App;
 use crate::auth::{self, Admin, Caller, Viewer};
 use crate::error::{ApiError, ApiResult};
+use crate::media::log::Origin;
 use crate::media::{self, Media, Output, PreviewEvent, Source};
 use crate::server::ws_send;
 
@@ -47,6 +48,18 @@ pub async fn session(_: Viewer) -> ApiResult<Response> {
     Ok(no_store(axum::Json(json!({ "session": MEDIA.view() }))))
 }
 
+#[derive(Deserialize)]
+pub struct LogQuery {
+    log: Option<i64>,
+    #[serde(default)]
+    after: u64,
+}
+
+/// `GET /media/log`: what happened to the streams since the hub started, also after they stopped.
+pub async fn log(_: Viewer, Query(query): Query<LogQuery>) -> ApiResult<Response> {
+    Ok(no_store(axum::Json(MEDIA.log.view(query.log, query.after))))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OutputInput {
@@ -64,6 +77,11 @@ pub struct StartInput {
     pace_kbps: Option<u32>,
 }
 
+/// Why a start was refused. A rejected field's own message says more than the general one.
+fn reason(error: &ApiError) -> String {
+    if error.fields.is_empty() { error.message.clone() } else { error.fields.values().cloned().collect::<Vec<_>>().join(" ") }
+}
+
 fn peer_address(app: &App, peer_id: &str, port: u16) -> ApiResult<SocketAddr> {
     let vpn = app.vpn.get().ok_or_else(|| ApiError::unavailable("vpn_unavailable", "The mesh VPN is not running, so there is no way to another node."))?;
     let status = vpn.status();
@@ -75,7 +93,10 @@ fn peer_address(app: &App, peer_id: &str, port: u16) -> ApiResult<SocketAddr> {
 /// `PUT /media/session`: starts a stream and saves it, so it resumes after a restart. Refused
 /// while one runs (`409`).
 pub async fn start(State(app): State<App>, Admin(_): Admin, Json(input): Json<StartInput>) -> ApiResult<Response> {
-    start_session(&app, input.clone()).await?;
+    if let Err(error) = start_session(&app, input.clone()).await {
+        MEDIA.log.error(Origin::Stream, format!("The stream could not start: {}", reason(&error)));
+        return Err(error);
+    }
     let text = serde_json::to_string(&input).map_err(|_| ApiError::internal())?;
     app.store.call(move |c| kaonic_store::settings::set(c, SESSION_KEY, &text)).await?;
     Ok((StatusCode::CREATED, no_store(axum::Json(json!({ "session": MEDIA.view() })))).into_response())
@@ -111,16 +132,21 @@ async fn start_session(app: &App, input: StartInput) -> ApiResult<()> {
         });
     }
     let capabilities = media::capabilities().await;
+    if capabilities.gstreamer_checking && !matches!(input.source, Source::Udp { .. }) {
+        return Err(ApiError::unavailable("gstreamer_checking", "This node is still checking GStreamer. Try again in a minute."));
+    }
     let mut allow: media::Allow = Arc::new(|_| false);
     let (mut camera, mut file) = (None, None);
     match &mut input.source {
         Source::Camera { device, codec, encoder, bitrate_kbps, .. } => {
-            // The bitrate used, also as the session shows it.
-            *bitrate_kbps = Some(bitrate_kbps.unwrap_or(700).clamp(100, 4000));
+            // The bitrate used, also as the session shows it. An H.265 camera sets its own.
+            *bitrate_kbps = (*codec != media::Codec::H265).then(|| bitrate_kbps.unwrap_or(700).clamp(100, 4000));
             camera = Some(capabilities.cameras.iter().find(|camera| &camera.device == device).cloned().ok_or_else(|| ApiError::field("source", "There is no such camera."))?);
             let needs = match (codec, encoder) {
                 (media::Codec::H264, media::Encoder::Cpu) => capabilities.cpu_h264,
                 (media::Codec::H264, media::Encoder::Camera) => capabilities.camera_h264,
+                (media::Codec::H265, media::Encoder::Camera) => capabilities.camera_h265,
+                (media::Codec::H265, media::Encoder::Cpu) => false,
                 _ => capabilities.gstreamer,
             };
             if !needs {
@@ -177,7 +203,9 @@ pub async fn stop(State(app): State<App>, Admin(_): Admin) -> ApiResult<Response
 /// At start: resumes the saved session, trying again until it starts (a node it streams to may
 /// not be on the VPN yet), unless it is stopped or replaced meanwhile.
 pub fn restore(app: App) {
+    media::warm_up();
     tokio::spawn(async move {
+        let mut told = String::new();
         loop {
             let saved = app.store.call(|c| kaonic_store::settings::get(c, SESSION_KEY)).await.ok().flatten();
             let Some(input) = saved.and_then(|text| serde_json::from_str::<StartInput>(&text).ok()) else { return };
@@ -186,10 +214,14 @@ pub fn restore(app: App) {
             }
             match start_session(&app, input).await {
                 Ok(()) => {
-                    log::info!("media: the saved session resumed");
+                    MEDIA.log.info(Origin::Stream, "The stream that ran before the hub started was resumed.");
                     return;
                 }
-                Err(error) => log::debug!("media: the saved session cannot resume yet: {}", error.message),
+                Err(error) if reason(&error) != told => {
+                    told = reason(&error);
+                    MEDIA.log.warn(Origin::Stream, format!("The stream that ran before the hub started cannot resume yet: {told}"));
+                }
+                Err(_) => {}
             }
             tokio::time::sleep(RESTORE_EVERY).await;
         }
@@ -230,10 +262,14 @@ async fn serve(app: App, caller: Caller, mut socket: WebSocket) {
                     Ok(PreviewEvent::Format(format)) => Message::Text(json!({ "format": format }).to_string().into()),
                     Ok(PreviewEvent::Stopped) => Message::Text(json!({ "stopped": true }).to_string().into()),
                     // A slow browser misses packets; its decoder waits for the next keyframe.
-                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Lagged(missed)) => {
+                        MEDIA.preview_missed(missed);
+                        continue;
+                    }
                     Err(RecvError::Closed) => break,
                 };
                 if !ws_send(&mut socket, message).await {
+                    MEDIA.log.warn(Origin::Preview, "A preview was closed: its browser was gone or too slow to take the stream.");
                     break;
                 }
             }
