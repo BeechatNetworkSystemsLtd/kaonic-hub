@@ -1,6 +1,7 @@
 //! The measuring: what a receiver counts, how a sender paces itself, and the rules for when
 //! a test may start. Pure, with the clock passed in.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::wire::Report;
@@ -113,11 +114,9 @@ impl Pace {
     }
 }
 
-/// The sending rate of a paced test, from what the receiver reports each interval. A chosen
-/// rate stays. Otherwise it climbs by `step` while most of it arrives; each time it loses, it
-/// drops just below the last rate that arrived whole (or what arrived, if more) and the step
-/// shrinks, so it closes in on the link's capacity and then follows it, never below half of
-/// where it first settled.
+/// The sending rate of a paced test. A chosen rate stays; otherwise it climbs by `step` until the
+/// link loses more than it does at any rate, or a queue builds up. Each time the rate drops and
+/// the step shrinks, so it closes in on what the link carries.
 #[derive(Debug)]
 pub struct RateControl {
     pub kbps: f64,
@@ -129,6 +128,19 @@ pub struct RateControl {
     good: f64,
     /// Where it first settled.
     settled: Option<f64>,
+    /// While a queue drains: the most that arrived, which is what the link carries.
+    draining: Option<f64>,
+    /// The most that arrived lately, averaged: what the link can carry.
+    carries: f64,
+    /// The loss of the last intervals.
+    losses: VecDeque<f64>,
+    /// What arrived in the last `ARRIVED_INTERVALS`.
+    arrived: VecDeque<f64>,
+    /// Intervals without a report since the last one.
+    silent: u32,
+    before_silence: Option<f64>,
+    /// The fewest seconds of data on the way so far: the link's own delay, not a queue.
+    delay: f64,
 }
 
 /// The first step, while nothing was lost yet; each loss shrinks it to a third, down to `STEP_MIN`.
@@ -136,23 +148,97 @@ const STEP_START: f64 = 1.5;
 const STEP_MIN: f64 = 1.04;
 /// Loss above this means the rate is too high; below it the link's own loss is no reason to stop.
 const LOSS_HIGH: f64 = 0.08;
+/// The link's own loss is the median of this many intervals, but at most `LOSS_RADIO`: more is
+/// always a rate too high. Loss counts as high above `LOSS_RISE` times that.
+const LOSS_INTERVALS: usize = 10;
+const LOSS_RADIO: f64 = 0.2;
+const LOSS_RISE: f64 = 1.3;
+/// What arrives is averaged over this many intervals: reports lag, so one alone is uneven.
+const ARRIVED_INTERVALS: usize = 4;
+/// Lost up to `LOSS_HOLD` at a rate that mostly arrives (`ARRIVES`): ease off a little, do not cut.
+const LOSS_HOLD: f64 = 0.15;
+const ARRIVES: f64 = 0.88;
+const EASE: f64 = 0.96;
+/// How much of an old peak still counts after each interval.
+const CARRIES_FADE: f64 = 0.99;
+/// More seconds of data on the way than `QUEUED_MAX` is a queue. The rate drops to `DRAIN` of
+/// what the link carries until only `QUEUED_OK` is left.
+const QUEUED_MAX: f64 = 1.0;
+const QUEUED_OK: f64 = 0.5;
+const DRAIN: f64 = 0.6;
+/// How far what the link carries is corrected down in each interval of draining.
+const DRAIN_FOLLOWS: f64 = 0.3;
+/// More than this is never taken for the link's own delay.
+const DELAY_MAX: f64 = 2.0;
+/// Without a report the rate drops to this share: the reports need room on the channel too.
+const NO_REPORT: f64 = 0.7;
 /// Settled at this share, leaving a little room for other traffic.
 const HEADROOM: f64 = 0.95;
 const FLOOR: f64 = 0.5;
 
 impl RateControl {
     pub fn new(start: f64, min: f64, max: f64, fixed: bool) -> Self {
-        Self { kbps: start.clamp(min, max), min, max, fixed, step: STEP_START, good: min, settled: None }
+        Self { kbps: start.clamp(min, max), min, max, fixed, step: STEP_START, good: min, settled: None, draining: None, carries: 0.0, losses: VecDeque::new(), arrived: VecDeque::new(), silent: 0, before_silence: None, delay: DELAY_MAX }
     }
 
-    /// One interval: `sent` and `delivered` kbit/s and the loss (0..1) the receiver saw.
-    pub fn on_interval(&mut self, sent: f64, delivered: f64, loss: f64) -> f64 {
+    /// An interval without any report from the receiver.
+    pub fn on_silence(&mut self) -> f64 {
+        if !self.fixed {
+            self.silent += 1;
+            self.before_silence.get_or_insert(self.kbps);
+            self.kbps = (self.kbps * NO_REPORT).max(self.carries * FLOOR).max(self.min).min(self.kbps);
+        }
+        self.kbps
+    }
+
+    /// One interval: `sent` and `delivered` kbit/s, the loss (0..1) the receiver saw and how
+    /// many kbit are still on their way.
+    pub fn on_interval(&mut self, sent: f64, delivered: f64, loss: f64, on_the_way: f64) -> f64 {
         if self.fixed {
             return self.kbps;
         }
-        if loss > LOSS_HIGH {
-            let at = self.good.max(delivered) * HEADROOM;
-            let floor = self.settled.get_or_insert(at.clamp(self.min, self.max)).to_owned() * FLOOR;
+        // The reports are back: from the rate before, they say whether it was too high.
+        self.kbps = self.before_silence.take().unwrap_or(self.kbps);
+        let high = LOSS_HIGH.max(self.own_loss() * LOSS_RISE);
+        self.losses.push_back(loss);
+        if self.losses.len() > LOSS_INTERVALS {
+            self.losses.pop_front();
+        }
+        // After silent intervals a report shows what arrived in all of them.
+        let intervals = std::mem::take(&mut self.silent) + 1;
+        let delivered = delivered / f64::from(intervals);
+        for _ in 0..intervals.min(ARRIVED_INTERVALS as u32) {
+            self.arrived.push_back(delivered);
+        }
+        while self.arrived.len() > ARRIVED_INTERVALS {
+            self.arrived.pop_front();
+        }
+        let sum = self.arrived.iter().sum::<f64>();
+        let average = sum / self.arrived.len() as f64;
+        self.carries = (self.carries * CARRIES_FADE).max(sum / ARRIVED_INTERVALS as f64);
+        // By the average: in one interval a short stall looks like a slow link with a long queue.
+        let waiting = on_the_way / average.max(1.0);
+        self.delay = self.delay.min(waiting);
+        let queued = waiting - self.delay;
+        if queued > QUEUED_MAX || self.draining.is_some_and(|_| queued > QUEUED_OK) {
+            if self.draining.is_none() {
+                self.step = (1.0 + (self.step - 1.0) / 3.0).max(STEP_MIN);
+                self.good = self.min;
+            }
+            // A link that slows down meanwhile is followed: its queue would not empty otherwise.
+            let carries = self.draining.map_or(average, |carries| carries + (average - carries).min(0.0) * DRAIN_FOLLOWS).max(delivered);
+            self.draining = Some(carries);
+            self.kbps = carries * DRAIN;
+        } else if let Some(carries) = self.draining.take() {
+            self.kbps = carries * HEADROOM;
+            self.settled.get_or_insert(self.kbps);
+        } else if loss > high && loss <= LOSS_HOLD && self.arrived.len() == ARRIVED_INTERVALS && average >= sent * ARRIVES {
+            self.kbps *= EASE;
+            self.settled.get_or_insert(self.kbps);
+            self.step = (1.0 + (self.step - 1.0) / 3.0).max(STEP_MIN);
+        } else if loss > high {
+            let at = self.good.max(delivered).max(average) * HEADROOM;
+            let floor = self.settled.get_or_insert(at.clamp(self.min, self.max)).min(self.carries) * FLOOR;
             self.kbps = at.min(self.kbps).max(floor);
             self.step = (1.0 + (self.step - 1.0) / 3.0).max(STEP_MIN);
             self.good = self.min;
@@ -163,6 +249,13 @@ impl RateControl {
         }
         self.kbps = self.kbps.clamp(self.min, self.max);
         self.kbps
+    }
+
+    /// What the link loses at any rate.
+    fn own_loss(&self) -> f64 {
+        let mut losses: Vec<f64> = self.losses.iter().copied().collect();
+        losses.sort_by(f64::total_cmp);
+        losses.get(losses.len().saturating_sub(1) / 2).map_or(0.0, |loss| loss.min(LOSS_RADIO))
     }
 
     /// Lost at some rate: it found the link's capacity.
@@ -287,35 +380,187 @@ mod tests {
     fn the_rate_climbs_fast_then_settles_below_the_loss_and_follows_the_link() {
         let close = |a: f64, b: f64| (a - b).abs() < 0.01;
         let mut rate = RateControl::new(100.0, 8.0, 1000.0, false);
-        assert_eq!(rate.on_interval(100.0, 99.0, 0.0), 150.0);
-        assert_eq!(rate.on_interval(150.0, 110.0, 0.05), 225.0, "a lagging report and the link's own loss still count as arriving");
+        assert_eq!(rate.on_interval(100.0, 99.0, 0.0, 0.0), 150.0);
+        assert_eq!(rate.on_interval(150.0, 110.0, 0.05, 0.0), 225.0, "a lagging report and the link's own loss still count as arriving");
         // The link is full: 160 arrives of 225, 18 % lost. Just below what arrived; smaller steps now.
-        assert!(close(rate.on_interval(225.0, 160.0, 0.18), 152.0));
+        assert!(close(rate.on_interval(225.0, 160.0, 0.18, 0.0), 152.0));
         assert!(rate.settled());
-        assert!(close(rate.on_interval(152.0, 152.0, 0.0), 177.33));
+        assert!(close(rate.on_interval(152.0, 152.0, 0.0, 0.0), 177.33));
         // Lost again: below the last rate that arrived whole.
-        assert!(close(rate.on_interval(177.33, 150.0, 0.15), 144.4));
-        assert!(close(rate.on_interval(144.4, 144.0, 0.0), 152.42), "a smaller step again");
-        for _ in 0..50 {
-            rate.on_interval(100.0, 10.0, 0.9);
+        assert!(close(rate.on_interval(177.33, 150.0, 0.15, 0.0), 144.4));
+        assert!(close(rate.on_interval(144.4, 144.0, 0.0, 0.0), 152.42), "a smaller step again");
+        for _ in 0..10 {
+            rate.on_interval(100.0, 10.0, 0.9, 0.0);
         }
-        assert!(close(rate.kbps, 76.0), "never below half of where it settled");
+        assert!((60.0..=76.0).contains(&rate.kbps), "a bad spell takes about half of the rate: {}", rate.kbps);
+        for _ in 0..200 {
+            rate.on_interval(100.0, 10.0, 0.9, 0.0);
+        }
+        assert!(rate.kbps < 20.0, "a link that stays bad is followed down: {}", rate.kbps);
         let mut capped = RateControl::new(900.0, 8.0, 1000.0, false);
-        assert_eq!(capped.on_interval(900.0, 900.0, 0.0), 1000.0);
+        assert_eq!(capped.on_interval(900.0, 900.0, 0.0, 0.0), 1000.0);
         let mut fixed = RateControl::new(64.0, 8.0, 1000.0, true);
-        assert_eq!(fixed.on_interval(64.0, 10.0, 0.5), 64.0, "a chosen rate is kept");
+        assert_eq!(fixed.on_interval(64.0, 10.0, 0.5, 0.0), 64.0, "a chosen rate is kept");
         assert_eq!(RateControl::new(5.0, 8.0, 1000.0, false).kbps, 8.0);
+    }
+
+    #[test]
+    fn a_link_that_slows_down_while_its_queue_drains_is_followed() {
+        let mut rate = RateControl::new(1000.0, 8.0, 4800.0, false);
+        let mut queue = 0.0;
+        for interval in 0..60 {
+            let link = if interval < 6 { 1000.0 } else { 300.0 };
+            let sent = rate.kbps;
+            let through = (queue + sent).min(link);
+            queue += sent - through;
+            rate.on_interval(sent, through, 0.0, queue);
+        }
+        assert!(queue < 300.0 && rate.kbps < 400.0, "{queue:.0} kbit waiting at {:.0} kbit/s", rate.kbps);
+    }
+
+    #[test]
+    fn a_link_with_its_own_loss_keeps_most_of_its_speed() {
+        // 500 kbit/s, 15 % lost at any rate, and a second in which nothing gets through.
+        let mut rate = RateControl::new(300.0, 8.0, 1000.0, false);
+        let mut arrived = 0.0;
+        for interval in 0..40 {
+            let sent = rate.kbps;
+            if (10..12).contains(&interval) {
+                rate.on_silence();
+                continue;
+            }
+            let delivered = (sent * 0.85).min(500.0);
+            arrived += delivered / 40.0;
+            rate.on_interval(sent, delivered, 1.0 - delivered / sent, 0.0);
+        }
+        assert!(arrived > 300.0, "{arrived:.0} kbit/s arrived");
+    }
+
+    #[test]
+    fn the_rate_stays_near_what_an_uneven_link_carries() {
+        // 1200 kbit/s, a few percent lost at any rate, and reports that lag, so an interval
+        // shows half of what arrived or the rest of the one before.
+        for seed in 1..=20u32 {
+            let mut rate = RateControl::new(1200.0, 8.0, 4800.0, false);
+            let mut random = seed;
+            let mut next = || {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f64::from(random >> 16) / 65536.0
+            };
+            let (mut late, mut arrived, mut lost) = (0.0, 0.0, 0.0);
+            for _ in 0..40 {
+                let sent = rate.kbps;
+                let through = sent.min(1200.0) * (1.0 - 0.12 * next() * next());
+                let hidden = if next() < 0.25 { through * 0.5 } else { 0.0 };
+                let delivered = late + through - hidden;
+                late = hidden;
+                (arrived, lost) = (arrived + through / 40.0, lost + (sent - through) / 40.0);
+                rate.on_interval(sent, delivered, 1.0 - through / sent, 0.0);
+            }
+            assert!(arrived > 960.0, "seed {seed}: {arrived:.0} of 1200 kbit/s arrived");
+            assert!(lost < arrived * 0.12, "seed {seed}: {lost:.0} kbit/s lost beside {arrived:.0}");
+        }
+    }
+
+    #[test]
+    fn reports_that_arrive_bunched_do_not_look_like_a_faster_link() {
+        // 500 kbit/s that loses what is above it; reports go missing for up to 1.5 s, and the next
+        // one shows all that arrived since.
+        for seed in 1..=20u32 {
+            let mut rate = RateControl::new(400.0, 8.0, 4800.0, false);
+            let mut random = seed;
+            let mut next = || {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f64::from(random >> 16) / 65536.0
+            };
+            let (mut unseen, mut unseen_lost, mut missing) = (0.0, 0.0, 0);
+            let (mut sent_late, mut through_late) = (0.0, 0.0);
+            for interval in 0..40 {
+                let sent = rate.kbps;
+                let through = sent.min(500.0) * 0.97;
+                (unseen, unseen_lost) = (unseen + through, unseen_lost + sent - through);
+                if interval >= 10 {
+                    (sent_late, through_late) = (sent_late + sent, through_late + through);
+                }
+                if missing == 0 && next() < 0.3 {
+                    missing = 1 + (next() * 3.0) as u32;
+                }
+                if missing > 0 {
+                    missing -= 1;
+                    rate.on_silence();
+                } else {
+                    rate.on_interval(sent, unseen, unseen_lost / (unseen + unseen_lost), 0.0);
+                    (unseen, unseen_lost) = (0.0, 0.0);
+                }
+            }
+            let loss = 1.0 - through_late / sent_late;
+            assert!(loss < 0.15, "seed {seed}: {:.0} % lost, rate {:.0}", loss * 100.0, rate.kbps);
+            assert!(through_late / 30.0 > 330.0, "seed {seed}: {:.0} of 500 kbit/s used", through_late / 30.0);
+        }
+    }
+
+    #[test]
+    fn a_full_queue_and_missing_reports_slow_the_sender() {
+        // A 300 kbit/s link that queues instead of losing.
+        let mut rate = RateControl::new(200.0, 8.0, 4800.0, false);
+        let (mut queued, mut longest, mut arrived) = (0.0f64, 0.0f64, 0.0);
+        for _ in 0..60 {
+            let sent = rate.kbps;
+            let delivered = (queued / 0.5 + sent).min(300.0);
+            queued += (sent - delivered) * 0.5;
+            longest = longest.max(queued / 300.0);
+            arrived += delivered / 60.0;
+            rate.on_interval(sent, delivered, 0.0, queued);
+        }
+        assert!(arrived > 240.0, "{arrived:.0} of 300 kbit/s used");
+        assert!(longest < 3.0, "queued up to {longest:.1} s");
+        let before = rate.kbps;
+        rate.on_silence();
+        assert!(rate.on_silence() < before / 2.0 + 1.0);
+        let mut fixed = RateControl::new(64.0, 8.0, 1000.0, true);
+        assert_eq!(fixed.on_silence(), 64.0);
+    }
+
+    /// The share of `capacity` a test uses on a link that queues, whose reports are `lag` intervals
+    /// old, with one interval in which nothing arrives.
+    fn used(capacity: f64, lag: usize, stall: Option<usize>) -> f64 {
+        let mut rate = RateControl::new(300.0, 8.0, 4800.0, false);
+        let (mut sent, mut through) = (0.0, vec![0.0f64; lag + 1]);
+        for interval in 0..80 {
+            let kbps = rate.kbps;
+            sent += kbps * 0.5;
+            let arrived = through.last().unwrap() + if stall == Some(interval) { 0.0 } else { capacity * 0.5 };
+            through.push(arrived.min(sent));
+            let known = |back: usize| through[through.len() - 1 - back];
+            let delivered = (known(lag) - known(lag + 1).min(known(lag))) * 2.0;
+            if delivered > 0.0 {
+                rate.on_interval(kbps, delivered, 0.0, sent - known(lag));
+            } else {
+                rate.on_silence();
+            }
+        }
+        (through[through.len() - 1] - through[through.len() - 41]) / (capacity * 20.0)
+    }
+
+    #[test]
+    fn a_short_stall_or_slow_reports_do_not_look_like_a_slow_link() {
+        for capacity in [40.0, 150.0, 500.0, 1200.0] {
+            for (lag, stall) in [(0, None), (0, Some(45)), (1, Some(45)), (2, None), (2, Some(45))] {
+                let share = used(capacity, lag, stall);
+                assert!(share > 0.75, "{capacity} kbit/s, reports {lag} late, stall {stall:?}: {share:.2} used");
+            }
+        }
     }
 
     #[test]
     fn a_start_above_the_link_comes_back_up_to_it() {
         // 1200 into a 300 kbit/s link; the first report lags, so only 120 seemed to arrive.
         let mut rate = RateControl::new(1200.0, 8.0, 4800.0, false);
-        assert!(rate.on_interval(1200.0, 120.0, 0.7) < 120.0);
+        assert!(rate.on_interval(1200.0, 120.0, 0.7, 0.0) < 120.0);
         let mut seconds = 0.0;
         while rate.kbps < 280.0 {
             let sent = rate.kbps;
-            rate.on_interval(sent, sent.min(300.0), if sent > 300.0 { 1.0 - 300.0 / sent } else { 0.0 });
+            rate.on_interval(sent, sent.min(300.0), if sent > 300.0 { 1.0 - 300.0 / sent } else { 0.0 }, 0.0);
             seconds += 0.5;
         }
         assert!(seconds <= 3.0, "back to the link's rate in {seconds} s");

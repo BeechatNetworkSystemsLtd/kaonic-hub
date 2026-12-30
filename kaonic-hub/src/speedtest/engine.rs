@@ -31,10 +31,11 @@ const FINAL_WAIT: Duration = Duration::from_secs(3);
 /// A receiver gives up this long after the phase should have ended.
 const RECEIVE_SLACK: Duration = Duration::from_secs(4);
 const PROBE_EVERY: Duration = Duration::from_secs(1);
-/// The link is too slow for the mesh's own traffic: no answer to a probe for this long, or
-/// a round trip longer than `RTT_LIMIT` `SLOW_IN_A_ROW` times running (one slow answer is
-/// queueing at full rate, not a link in trouble).
+/// A test stops when nothing came from the other side for this long. Lost probes alone do not
+/// count: they are sent once, on a full channel.
 const PROBE_SILENCE: Duration = Duration::from_secs(6);
+/// It also stops when round trips take longer than this `SLOW_IN_A_ROW` times running: one slow
+/// answer is only a queue at full rate.
 const RTT_LIMIT: Duration = Duration::from_secs(4);
 const SLOW_IN_A_ROW: u32 = 2;
 /// The rate of a paced sender is set again this often from the reports.
@@ -230,7 +231,6 @@ impl Probe {
 
     fn on_echoed(&mut self, phase: &Phase, sent_us: u32) -> Outcome<()> {
         let rtt = Duration::from_micros((phase.us() as u32).wrapping_sub(sent_us).into());
-        self.heard = Instant::now();
         phase.update(|live| live.rtts_ms.push((rtt.as_secs_f64() * 10_000.0).round() / 10.0));
         self.slow = if rtt > RTT_LIMIT { self.slow + 1 } else { 0 };
         if self.slow >= SLOW_IN_A_ROW { Err("link_slow") } else { Ok(()) }
@@ -243,6 +243,7 @@ async fn take(phase: &Phase, io: &Io, probe: &mut Probe, bytes: &[u8]) -> Outcom
     if message.session != phase.session {
         return Ok(None);
     }
+    probe.heard = Instant::now();
     match message.body {
         Body::Echo { id, sent_us } => {
             io.put(&Message::new(message.session, message.phase, Body::Echoed { id, sent_us })).await?;
@@ -329,7 +330,13 @@ pub async fn send_datagrams(phase: &Phase, io: &mut Io, stop: &mut Stop, size: u
                     let got = report.packets.saturating_sub(interval_report.packets);
                     let lost = report.lost.saturating_sub(interval_report.lost);
                     let loss = if got + lost == 0 { 0.0 } else { f64::from(lost) / f64::from(got + lost) };
-                    let kbps = rate.on_interval(kbps(sent - interval_sent, RATE_INTERVAL), kbps(report.bytes.saturating_sub(interval_report.bytes), RATE_INTERVAL), loss);
+                    let kbps = if now.duration_since(heard) >= RATE_INTERVAL {
+                        rate.on_silence()
+                    } else {
+                        let delivered = kbps(report.bytes.saturating_sub(interval_report.bytes), RATE_INTERVAL);
+                        let on_the_way = sent.saturating_sub(report.bytes).saturating_sub(u64::from(report.lost) * size as u64);
+                        rate.on_interval(kbps(sent - interval_sent, RATE_INTERVAL), delivered, loss, on_the_way as f64 * 8.0 / 1000.0)
+                    };
                     pace.set_rate(kbps);
                     phase.update(|live| live.rate_kbps = Some(kbps));
                     (interval_end, interval_sent, interval_report) = (now + RATE_INTERVAL, sent, report);
@@ -689,6 +696,41 @@ mod tests {
         let got = live(&receiver);
         let kbps = got.report.bytes as f64 * 8.0 / 1000.0 / got.received_for.unwrap().as_secs_f64();
         assert!(kbps > 240.0, "{kbps} kbit/s arrived");
+    }
+
+    #[tokio::test]
+    async fn lost_probes_do_not_end_a_test_whose_data_or_reports_arrive() {
+        /// Two ends where every answer to a probe is lost.
+        fn without_answers() -> (Io, Io) {
+            fn relay() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+                let (tx, mut from) = mpsc::channel::<Vec<u8>>(64);
+                let (to, rx) = mpsc::channel(1024);
+                tokio::spawn(async move {
+                    while let Some(bytes) = from.recv().await {
+                        if !matches!(Message::decode(&bytes), Some(Message { body: Body::Echoed { .. }, .. })) {
+                            let _ = to.try_send(bytes);
+                        }
+                    }
+                });
+                (tx, rx)
+            }
+            let ((a_tx, b_rx), (b_tx, a_rx)) = (relay(), relay());
+            (Io { tx: a_tx, rx: a_rx }, Io { tx: b_tx, rx: b_rx })
+        }
+        let run = async |sender_probes: bool| {
+            let (mut a, mut b) = without_answers();
+            let (sender, receiver) = (phase(sender_probes, 8000), phase(!sender_probes, 8000));
+            let (_keep, mut stop_a) = watch::channel(None);
+            let mut stop_b = stop_a.clone();
+            let ends = tokio::join!(
+                send_datagrams(&sender, &mut a, &mut stop_a, 500, RateControl::new(40.0, 8.0, 40.0, true)),
+                receive_datagrams(&receiver, &mut b, &mut stop_b, u32::MAX),
+            );
+            assert!(live(&sender).rtts_ms.is_empty() && live(&receiver).rtts_ms.is_empty());
+            ends
+        };
+        let (upload, download) = tokio::join!(run(true), run(false));
+        assert_eq!((upload, download), ((Ok(()), Ok(())), (Ok(()), Ok(()))));
     }
 
     #[tokio::test]

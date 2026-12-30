@@ -218,9 +218,9 @@ pub fn datagram_size(app: &App, mode: Mode) -> usize {
     size.clamp(wire::DATA_HEADER, wire::MAX_LEN)
 }
 
-/// The mesh radio's PHY bit rate, kbit/s, when known (OFDM).
+/// The mesh radio's PHY bit rate, kbit/s, when known.
 fn phy_kbps(app: &App) -> Option<f64> {
-    app.mesh.as_ref().and_then(|mesh| mesh.radio_settings()).and_then(|settings| settings.bit_rate()).map(|bps| f64::from(bps) / 1000.0)
+    app.mesh.as_ref().and_then(|mesh| mesh.tuning()).map(|tuning| f64::from(tuning.modulation().bit_rate_bps()) / 1000.0)
 }
 
 /// The pacing of a UDP or radio test: the chosen rate, or a climb from half the radio's PHY
