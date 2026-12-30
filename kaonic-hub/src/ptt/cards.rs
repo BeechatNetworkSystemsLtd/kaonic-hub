@@ -47,6 +47,11 @@ pub fn present() -> Vec<Card> {
     std::fs::read_to_string("/proc/asound/cards").map(|text| parse(&text)).unwrap_or_default()
 }
 
+/// Whether the kernel has sound support but no card. False where that cannot be told.
+pub fn none_present() -> bool {
+    std::fs::read_to_string("/proc/asound/cards").is_ok_and(|text| parse(&text).is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

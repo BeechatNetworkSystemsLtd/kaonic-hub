@@ -858,6 +858,8 @@ struct Engine {
     /// The admin's talker id (its identity hash's first 4 bytes), once known.
     admin_talker: Option<[u8; 4]>,
     admin_counter: Coalesce,
+    /// No sound card at the last look, so none is opened.
+    no_card: bool,
     keyed: Option<(Source, Instant)>,
     /// When `/ptt/key` stops holding the device microphone keyed.
     hold_until: Option<Instant>,
@@ -936,6 +938,7 @@ impl Engine {
             counter: (0, 0),
             admin_talker: None,
             admin_counter: Coalesce::new(ADMIN_COUNTER_WRITE),
+            no_card: false,
             ptt,
         };
         engine.load_counter().await;
@@ -989,6 +992,12 @@ impl Engine {
             return false;
         }
         let cards = cards::present();
+        // Without a card every open fails, and alsa-lib prints each failure to the log.
+        let no_card = cards::none_present();
+        if no_card != self.no_card {
+            log::info!("ptt: {}", if no_card { "no sound card, waiting for one" } else { "sound card found" });
+            self.no_card = no_card;
+        }
         let capture = cards::resolve(&settings.capture_device, &cards);
         let playback = cards::resolve(&settings.playback_device, &cards);
         let mut opened = false;
@@ -996,7 +1005,7 @@ impl Engine {
             if self.devices.0 != capture {
                 log::info!("ptt: microphone {capture}");
             }
-            self.capture = alsa::capture(&capture).inspect_err(|error| log::debug!("ptt: microphone: {error}")).ok();
+            self.capture = if no_card { None } else { alsa::capture(&capture).inspect_err(|error| log::debug!("ptt: microphone: {error}")).ok() };
             opened |= self.capture.is_some();
             self.devices.0 = capture;
         }
@@ -1004,7 +1013,7 @@ impl Engine {
             if self.devices.1 != playback {
                 log::info!("ptt: speaker {playback}");
             }
-            self.playback = alsa::playback(&playback).inspect_err(|error| log::debug!("ptt: speaker: {error}")).ok();
+            self.playback = if no_card { None } else { alsa::playback(&playback).inspect_err(|error| log::debug!("ptt: speaker: {error}")).ok() };
             opened |= self.playback.is_some();
             self.devices.1 = playback;
         }
@@ -1016,6 +1025,9 @@ impl Engine {
     /// Microphone gain and speaker volume on the card's mixer, as the plugin did; a card
     /// without the control gets them in software.
     async fn apply_mixer(&mut self) {
+        if self.no_card {
+            return;
+        }
         let settings = self.ptt.settings();
         let (capture, playback) = self.devices.clone();
         let (gain, volume) = (settings.mic_gain, settings.volume);
