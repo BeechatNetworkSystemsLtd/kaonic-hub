@@ -731,6 +731,30 @@ paths:
       responses:
         '200': { description: Saved; the body is as for GET. }
         '422': { $ref: '#/components/responses/Validation' }
+  /ui/node-label:
+    get:
+      tags: [System]
+      operationId: getUiNodeLabel
+      summary: Get how the web UI names nodes
+      x-role: viewer
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/UiNodeLabel' } } }
+    put:
+      tags: [System]
+      operationId: setUiNodeLabel
+      summary: Set how the web UI names nodes, for every browser
+      description: Display only, on this device; nothing is sent to other nodes and the API keeps using full ids.
+      x-role: admin
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/UiNodeLabel' } } }
+      responses:
+        '200':
+          description: Saved.
+          content: { application/json: { schema: { $ref: '#/components/schemas/UiNodeLabel' } } }
+        '422': { $ref: '#/components/responses/Validation' }
 
   # ── Updates ─────────────────────────────────────────────────────
   /software:
@@ -4984,6 +5008,12 @@ components:
           description: '`active`: both sides proved their certificates (AUTH). `refused`: the last attempt failed AUTH. `no_answer`: the radio lost the link setup.'
         rtt_ms: { type: [integer, 'null'] }
         detail: { type: [string, 'null'], description: Why the last link was refused or dropped. }
+    UiNodeLabel:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        label: { type: string, enum: [id, serial], default: id, description: '`id`: the short identity hash. `serial`: the short serial number, or the id where the serial is not known.' }
     Peer:
       type: object
       required: [id, codename, tag, version, online, first_seen_ts, last_seen_ts, hops, via_id, rssi, bearer, list, trust, link, tunnel_ip]
@@ -5007,6 +5037,7 @@ components:
             source: { type: string, enum: [confirmed, stayed, assumed, reported], description: '`confirmed`: it confirmed a network-wide change. `stayed`: it missed one (or went back) and runs the earlier settings. `assumed`: an older hub that cannot confirm was sent the change. `reported`: the node said so.' }
             change_id: { type: [string, 'null'] }
             ts_ms: { $ref: '#/components/schemas/TimestampMs' }
+        serial: { type: string, description: 'On the admin device: the serial number from the last `GET /peers/{peer_id}/remote/device`. Absent until then.' }
         bearer: { oneOf: [{ $ref: '#/components/schemas/BearerId' }, { type: 'null' }] }
         list: { $ref: '#/components/schemas/NodeList' }
         trust: { $ref: '#/components/schemas/PeerTrust' }

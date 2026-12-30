@@ -36,6 +36,9 @@ pub async fn device(State(app): State<App>, _: Viewer, Path(id): Path<String>) -
         let known = crate::api::radio_change::Known { peer: id.clone(), config: band["config"].clone(), source: "reported", change_id: None };
         crate::api::radio_change::remember(&app, vec![known]).await;
     }
+    if let Some(serial) = info["device"]["serial"].as_str() {
+        super::peers::remember_serial(&app, &id, serial).await;
+    }
     Ok(no_store(axum::Json(remote_device(&id, info))))
 }
 

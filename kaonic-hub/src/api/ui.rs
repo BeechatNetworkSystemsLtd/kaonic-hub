@@ -12,6 +12,8 @@ use crate::error::{ApiError, ApiResult};
 
 /// The pages shown in the menu, by the UI's page ids; unset until the admin chooses.
 const PAGES: &str = "ui.pages";
+/// How the UI names nodes; unset means by short id.
+const NODE_LABEL: &str = "ui.node_label";
 const MAX_PAGES: usize = 32;
 const MAX_ID: usize = 32;
 
@@ -66,9 +68,61 @@ pub async fn set_pages(State(app): State<App>, _: Admin, Json(body): Json<PagesB
     Ok(no_store(axum::Json(read(&app).await?)))
 }
 
+/// What the UI shows as a node's name. Display only: the API always takes full ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NodeLabel {
+    /// The short identity hash.
+    #[default]
+    Id,
+    /// The short serial number, where it is known.
+    Serial,
+}
+
+impl NodeLabel {
+    fn saved(text: Option<&str>) -> Self {
+        if text == Some("serial") { Self::Serial } else { Self::Id }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Serial => "serial",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLabelBody {
+    label: NodeLabel,
+}
+
+/// `GET /ui/node-label`
+pub async fn node_label(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
+    let text = app.store.call(|c| settings::get(c, NODE_LABEL)).await?;
+    Ok(no_store(axum::Json(NodeLabelBody { label: NodeLabel::saved(text.as_deref()) })))
+}
+
+/// `PUT /ui/node-label`
+pub async fn set_node_label(State(app): State<App>, _: Admin, Json(body): Json<NodeLabelBody>) -> ApiResult<Response> {
+    let label = body.label;
+    app.store.call(move |c| settings::set(c, NODE_LABEL, label.text())).await?;
+    Ok(no_store(axum::Json(NodeLabelBody { label })))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::valid_id;
+    use super::{NodeLabel, valid_id};
+
+    #[test]
+    fn nodes_are_named_by_id_unless_chosen_otherwise() {
+        assert_eq!(NodeLabel::saved(None), NodeLabel::Id);
+        assert_eq!(NodeLabel::saved(Some("other")), NodeLabel::Id);
+        for label in [NodeLabel::Id, NodeLabel::Serial] {
+            assert_eq!(NodeLabel::saved(Some(label.text())), label);
+        }
+    }
 
     #[test]
     fn page_ids_are_plain() {

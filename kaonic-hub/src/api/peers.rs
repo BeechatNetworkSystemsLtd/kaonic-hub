@@ -29,6 +29,9 @@ pub struct PeerView {
     /// On the admin device: the mesh band settings this node last ran, as far as the admin knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_radio: Option<serde_json::Value>,
+    /// On the admin device: the serial number the node last gave when asked about itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial: Option<String>,
     bearer: &'static str,
     list: &'static str,
     trust: TrustView,
@@ -50,6 +53,39 @@ struct ProvisioningView {
     updated_ts: i64,
 }
 
+/// Peers' serial numbers by node id, as JSON.
+const SERIALS_KEY: &str = "peers.serials";
+
+fn parse_serials(text: Option<String>) -> std::collections::HashMap<String, String> {
+    text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// Keeps a node's serial number for the peer list; a node that could not read its own is skipped.
+pub(crate) async fn remember_serial(app: &App, id: &str, serial: &str) {
+    if serial.is_empty() || serial == "unknown" {
+        return;
+    }
+    let (id, serial) = (id.to_owned(), serial.to_owned());
+    let result = app
+        .store
+        .call(move |c| {
+            let mut all = parse_serials(kaonic_store::settings::get(c, SERIALS_KEY)?);
+            if all.get(&id) == Some(&serial) {
+                return Ok(());
+            }
+            all.insert(id, serial);
+            kaonic_store::settings::set(c, SERIALS_KEY, &serde_json::json!(all).to_string())
+        })
+        .await;
+    if let Err(error) = result {
+        log::warn!("peers: could not record a serial number: {error}");
+    }
+}
+
+async fn serials(app: &App) -> std::collections::HashMap<String, String> {
+    parse_serials(app.store.call(|c| kaonic_store::settings::get(c, SERIALS_KEY)).await.ok().flatten())
+}
+
 /// What this node knows about trust, to show each peer against.
 pub struct Context {
     admin: Option<String>,
@@ -62,6 +98,7 @@ pub struct Context {
     /// Each direct peer's signal on its latest frame over its link.
     link_rssi: std::collections::HashMap<String, i8>,
     last_radio: std::collections::HashMap<String, serde_json::Value>,
+    serials: std::collections::HashMap<String, String>,
     /// Peers whose secure link was lost and is not back, with how long ago.
     lost: std::collections::HashMap<String, std::time::Duration>,
 }
@@ -101,7 +138,7 @@ pub async fn context(app: &App) -> Context {
     let link_rssi = link_rssi(app, &links);
     let lost = app.links.get().map(|links| links.lost_links()).unwrap_or_default();
     let last_radio = super::radio_change::last_known(app).await;
-    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels, link_rssi, last_radio, lost }
+    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels, link_rssi, last_radio, serials: serials(app).await, lost }
 }
 
 #[derive(Serialize)]
@@ -155,6 +192,7 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
         via_id: peer.via.clone().filter(|_| peer.hops > 0),
         rssi: context.link_rssi.get(&peer.id).copied().or(peer.rssi),
         last_radio: context.last_radio.get(&peer.id).cloned(),
+        serial: context.serials.get(&peer.id).cloned(),
         bearer: "radio",
         // From the admin's signed list, the same on every node. The admin is trusted without
         // being listed.
@@ -238,6 +276,7 @@ fn unheard(id: &str, context: &Context) -> PeerView {
         via_id: None,
         rssi: None,
         last_radio: context.last_radio.get(id).cloned(),
+        serial: context.serials.get(id).cloned(),
         bearer: "radio",
         list: "whitelist",
         trust: TrustView { network: "ours", is_admin: context.admin.as_deref() == Some(id), provisioning: None },

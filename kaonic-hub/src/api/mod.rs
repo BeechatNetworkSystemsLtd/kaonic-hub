@@ -89,6 +89,7 @@ pub fn router(app: App) -> Router {
         .route("/system/telemetry/stop", post(telemetry::stop))
         .route("/system/telemetry/download", get(telemetry::download))
         .route("/ui/pages", get(ui::pages).put(ui::set_pages))
+        .route("/ui/node-label", get(ui::node_label).put(ui::set_node_label))
         // A/B boot slots and kernel install
         .route("/system/boot", get(boot::get))
         .route("/system/boot/next", put(boot::set_next))

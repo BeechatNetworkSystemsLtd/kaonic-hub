@@ -1189,6 +1189,21 @@ async fn upstream_networks_are_reachable_from_the_mesh_unless_switched_off() {
 }
 
 #[tokio::test]
+async fn nodes_are_named_by_id_until_the_admin_chooses_serials() {
+    let mut hub = hub("node-label");
+    hub.set_up().await;
+    let path = "/api/v1/ui/node-label";
+    assert_eq!(hub.get(path).await, (StatusCode::OK, json!({ "label": "id" })));
+    assert_eq!(hub.write("PUT", path, json!({ "label": "serial" })).await, (StatusCode::OK, json!({ "label": "serial" })));
+    assert_eq!(hub.get(path).await.1["label"], "serial");
+    let (status, _) = hub.write("PUT", path, json!({ "label": "codename" })).await;
+    assert!(status.is_client_error());
+    assert_eq!(hub.get(path).await.1["label"], "serial");
+    // The menu's pages are a separate choice.
+    assert_eq!(hub.get("/api/v1/ui/pages").await.1["shown"], Value::Null);
+}
+
+#[tokio::test]
 async fn discovery_is_read_by_viewers_and_switched_by_the_admin() {
     let mut hub = hub("discovery");
     assert_eq!(hub.get("/api/v1/system/discovery").await.0, StatusCode::UNAUTHORIZED);
