@@ -4,6 +4,7 @@
 //! - [`table`]: peers' tunnel addresses and advertised prefixes.
 //! - [`tun`]: the TUN device and its routes (Linux).
 //! - [`service`]: the running VPN.
+//! - `greet`: when peers are greeted out of turn.
 //! - [`reliable`]: retransmission (ARQ) between hubs.
 //! - [`capture`]: packet capture for the VPN page (pcap download).
 //! - [`kernel`]: networks this node already reaches.
@@ -22,6 +23,7 @@ pub mod capture;
 pub mod firewall;
 pub mod flood;
 pub mod forward;
+mod greet;
 pub mod ip;
 pub mod kernel;
 #[cfg(target_os = "linux")]

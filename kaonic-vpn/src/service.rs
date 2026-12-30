@@ -16,6 +16,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use crate::ip::{self, Cidr, Summary};
 use crate::capture::Verdict;
 use crate::forward::{self, Emit, Forward};
+use crate::greet::Greetings;
 use crate::table::{Hello, RemoteRoute, Table, Update, tunnel_address};
 use crate::tun::{self, Tun};
 use crate::share::{self, Exposed, Facts, GatewaySettings, LanNet, Managed, NetworkCheck, NetworkConflict, Plan, PlanInput, ShareSettings, Skipped, UplinkRoutes, UplinkSettings};
@@ -24,7 +25,8 @@ use crate::{firewall, flood, kernel, probe};
 /// Mux streams.
 const STREAM_IP: u8 = 1;
 const STREAM_CONTROL: u8 = 2;
-/// HELLO interval. HELLOs are not acknowledged; a lost one is covered by the next.
+/// HELLO interval. HELLOs are not acknowledged; a lost one is covered by the next, a peer's first
+/// one sooner ([`Greetings`]).
 const HELLO_EVERY: Duration = Duration::from_secs(30);
 /// A gateway not heard from for this long is dropped.
 const GATEWAY_STALE: Duration = Duration::from_secs(100);
@@ -310,6 +312,8 @@ pub struct Vpn {
     forward_changed: Notify,
     /// The upstream's internet came or went: re-plan and tell peers at once.
     internet_changed: Notify,
+    /// When peers are greeted out of turn.
+    greetings: Mutex<Greetings>,
     /// Where sharing state is kept across restarts of the hub; None in tests.
     state_dir: Option<std::path::PathBuf>,
 }
@@ -455,6 +459,7 @@ impl Vpn {
             emits,
             forward_changed: Notify::new(),
             internet_changed: Notify::new(),
+            greetings: Mutex::new(Greetings::new(identity_hash)),
             state_dir,
         });
         if system {
@@ -660,6 +665,7 @@ impl Vpn {
             };
             let Ok(frames) = kaonic_mux::parse(&message.packet) else { continue };
             let mut routes_changed = false;
+            let mut answer = false;
             for frame in frames {
                 match (frame.kind, frame.stream) {
                     (Kind::Data, STREAM_IP) => {
@@ -729,7 +735,9 @@ impl Vpn {
                             let mut state = self.state.lock().expect("vpn lock");
                             let described = format!("{}{}", hello.tunnel, if hello.advertised.is_empty() { String::new() } else { format!(", routes {:?}", hello.advertised.iter().map(ToString::to_string).collect::<Vec<_>>()) });
                             let known = state.table.peer(&message.peer).is_some();
-                            match state.table.update(&message.peer, hello, now_ms() / 1000) {
+                            let update = state.table.update(&message.peer, hello, now_ms() / 1000);
+                            let unchanged = matches!(update, Update::Unchanged);
+                            match update {
                                 Update::Changed => {
                                     // A peer's first HELLO is news; its later changes are route churn.
                                     let level = if known { log::Level::Debug } else { log::Level::Info };
@@ -743,6 +751,7 @@ impl Vpn {
                                 }
                                 Update::Unchanged | Update::Throttled => {}
                             }
+                            answer |= state.table.peer(&message.peer).is_some() && self.greetings.lock().expect("vpn greetings lock").heard(&message.peer, !unchanged, Instant::now());
                         }
                     }
                     _ => {}
@@ -752,7 +761,11 @@ impl Vpn {
                 self.sync_routes();
                 if self.refresh_share() {
                     self.send_hello(self.links.established()).await;
+                    answer = false;
                 }
+            }
+            if answer && self.links.established().contains(&message.peer) {
+                self.send_hello(vec![message.peer.clone()]).await;
             }
         }
     }
@@ -761,6 +774,13 @@ impl Vpn {
     async fn keep_peers(&self, mut changes: broadcast::Receiver<String>) {
         let mut every = tokio::time::interval(HELLO_EVERY);
         loop {
+            let ask_at = self.greetings.lock().expect("vpn greetings lock").next();
+            let ask = async {
+                match ask_at {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
             let to: Vec<String> = tokio::select! {
                 change = changes.recv() => match change {
                     Ok(peer) => {
@@ -782,6 +802,11 @@ impl Vpn {
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                _ = ask => {
+                    let due = self.greetings.lock().expect("vpn greetings lock").due(Instant::now());
+                    let established = self.links.established();
+                    due.into_iter().filter(|peer| established.contains(peer)).collect()
+                }
                 _ = self.internet_changed.notified() => {
                     self.refresh_share();
                     self.links.established()
@@ -813,6 +838,7 @@ impl Vpn {
             state.wrong_tunnel.retain(|peer| established.contains(peer));
         }
         self.reliable.forget_closed(established);
+        self.greetings.lock().expect("vpn greetings lock").keep(established);
         self.sync_routes();
     }
 
@@ -824,13 +850,15 @@ impl Vpn {
             share::encode_gateway(&share.gateway.announced)
         };
         for peer in to {
+            self.greetings.lock().expect("vpn greetings lock").sent(&peer, Instant::now());
             let mut queue: VecDeque<Message> = [
                 Message { kind: Kind::Control, stream: STREAM_CONTROL, payload: hello.clone() },
                 Message { kind: Kind::Control, stream: STREAM_CONTROL, payload: gateway.clone() },
             ]
             .into();
             while let (Some(packet), _) = kaonic_mux::pack(&mut queue, self.config.max_packet) {
-                self.links.send(&peer, &packet).await;
+                // The peer's VPN waits for it: not dropped behind bulk data.
+                self.links.send_urgent(&peer, &packet).await;
             }
         }
     }
